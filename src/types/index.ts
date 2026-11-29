@@ -268,6 +268,14 @@ export interface OrderPaymentInfo {
   paidAt: string;
 }
 
+export interface OrderReview {
+  rating: 1 | 2 | 3 | 4 | 5;
+  comment?: string;
+  submittedAt: string;
+  orderId: string;
+  orderCode: string;
+}
+
 export interface Order {
   id: string;
   code: string;
@@ -291,6 +299,7 @@ export interface Order {
   erpStatusCode?: ErpOrderStatusCode;
   erpStatusLabel?: OrderTimelineStatus;
   deliveryConfirmation?: OrderDeliveryConfirmation;
+  review?: OrderReview;
   timeline: OrderTimelineEntry[];
   isDemonstrativeTracking: true;
   erpPayload: ErpOrderPayload;

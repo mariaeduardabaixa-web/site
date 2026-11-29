@@ -46,18 +46,11 @@ export const CartPage: React.FC<CartPageProps> = ({
   onRemoveItem,
   onProceedToCheckout,
 }) => {
-  const defaultAddress =
-    customer?.addresses.find((a) => a.isDefault) ??
-    customer?.addresses[0] ??
-    null;
-
   const pricing = calculateOrderPricing({
     items,
     customer,
     customerOrders,
     allOrders,
-    address: defaultAddress,
-    hasAddressProvided: Boolean(defaultAddress),
   });
 
   const summarizeCustomizations = (item: CartItem): string[] => {
@@ -262,7 +255,6 @@ export const CartPage: React.FC<CartPageProps> = ({
                   </div>
                   <ul className="text-xs text-[#181A1F] space-y-1 pl-6 list-disc">
                     <li>Desconto de 5% aplicado.</li>
-                    <li>Frete grátis aplicado.</li>
                   </ul>
                 </div>
               ) : (
@@ -288,23 +280,9 @@ export const CartPage: React.FC<CartPageProps> = ({
                   </div>
                 )}
 
-                <div className="flex justify-between">
-                  <span className="text-[#5A606B]">
-                    Frete{' '}
-                    {defaultAddress ? '(estimado)' : '(a calcular no checkout)'}
-                  </span>
-                  <span className="font-mono font-medium tabular-nums">
-                    {pricing.freeShippingApplied
-                      ? formatBRL(0)
-                      : defaultAddress
-                        ? formatBRL(pricing.shippingFee)
-                        : 'No próximo passo'}
-                  </span>
-                </div>
-
                 <div className="pt-3 border-t border-[#E5E2D8] flex justify-between items-baseline">
                   <span className="font-semibold text-[#181A1F]">
-                    Total previsto
+                    Total
                   </span>
                   <span className="text-xl font-semibold text-[#181A1F] font-mono tabular-nums">
                     {formatBRL(pricing.total)}

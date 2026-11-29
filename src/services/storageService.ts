@@ -10,6 +10,7 @@ import {
   CustomerProfile,
   Order,
   OrderDeliveryConfirmation,
+  OrderReview,
   OrderTimelineEntry,
 } from '../types';
 import {
@@ -35,6 +36,7 @@ const KEYS = {
 interface DemoErpOverlayState {
   currentStepIndex?: number;
   deliveryConfirmation?: OrderDeliveryConfirmation;
+  review?: OrderReview;
 }
 
 function getOverlayKey(order: Pick<Order, 'id' | 'code'>): string {
@@ -73,11 +75,13 @@ function applyOverlayAndNormalize(
       : normalized.currentStepIndex;
   const mergedConfirmation =
     normalized.deliveryConfirmation ?? overlay.deliveryConfirmation;
+  const mergedReview = normalized.review ?? overlay.review;
 
   return normalizeOrderForErpView({
     ...normalized,
     currentStepIndex: mergedStep,
     deliveryConfirmation: mergedConfirmation,
+    review: mergedReview,
   });
 }
 
@@ -361,13 +365,16 @@ export const storageService = {
       erpPreparedPayload,
     };
 
+    const deliveredStepIndex = ORDER_TIMELINE_STEPS.length - 1;
+
     const updatedOrder: Order = {
       ...current,
+      currentStepIndex: deliveredStepIndex,
       erpStatusCode: 'ENTREGA_CONFIRMADA_CLIENTE',
       erpStatusLabel: CLIENT_DELIVERY_CONFIRMED_STATUS,
       deliveryConfirmation: confirmation,
       timeline: buildErpTimelineFromStep(
-        current.currentStepIndex,
+        deliveredStepIndex,
         current.createdAt,
         confirmation,
         'erp_wms_demo',
@@ -378,7 +385,7 @@ export const storageService = {
     orders[idx] = updatedOrder;
     safeWrite(KEYS.ORDERS, orders);
     writeDemoErpOverlay(updatedOrder, {
-      currentStepIndex: updatedOrder.currentStepIndex,
+      currentStepIndex: deliveredStepIndex,
       deliveryConfirmation: confirmation,
     });
 
@@ -387,6 +394,65 @@ export const storageService = {
       alreadyConfirmed: false,
       syncMessage: syncResult.message,
     };
+  },
+
+  submitOrderReview(
+    orderId: string,
+    rating: 1 | 2 | 3 | 4 | 5,
+    comment?: string
+  ): {
+    order: Order | null;
+    review?: OrderReview;
+    error?: string;
+  } {
+    const orders = this.getAllOrders();
+    const idx = orders.findIndex((o) => o.id === orderId);
+    if (idx < 0) {
+      return { order: null, error: 'Pedido não encontrado.' };
+    }
+
+    const current = orders[idx];
+    if (!current.deliveryConfirmation?.confirmed) {
+      return {
+        order: current,
+        error: 'Confirme a entrega antes de avaliar o pedido.',
+      };
+    }
+
+    if (current.review) {
+      return {
+        order: current,
+        review: current.review,
+        error: 'Este pedido já foi avaliado.',
+      };
+    }
+
+    const safeRating = Math.max(1, Math.min(5, Math.round(rating))) as
+      | 1
+      | 2
+      | 3
+      | 4
+      | 5;
+    const cleanComment = (comment ?? '').trim().slice(0, 1000);
+
+    const review: OrderReview = {
+      rating: safeRating,
+      comment: cleanComment || undefined,
+      submittedAt: new Date().toISOString(),
+      orderId: current.id,
+      orderCode: current.code,
+    };
+
+    const updatedOrder: Order = {
+      ...current,
+      review,
+    };
+
+    orders[idx] = updatedOrder;
+    safeWrite(KEYS.ORDERS, orders);
+    writeDemoErpOverlay(updatedOrder, { review });
+
+    return { order: updatedOrder, review };
   },
 
   upsertOrderFromServer(order: Order): Order {
@@ -424,6 +490,7 @@ export const storageService = {
             ),
             deliveryConfirmation:
               s.deliveryConfirmation ?? existing.deliveryConfirmation,
+            review: s.review ?? existing.review,
           }
         : s;
       byKey.set(key, applyOverlayAndNormalize(mergedCandidate, overlayMap));

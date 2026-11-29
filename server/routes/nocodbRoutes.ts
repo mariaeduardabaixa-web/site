@@ -173,16 +173,6 @@ function formatCepDisplay(digits: string): string {
   return digits;
 }
 
-function simulateShippingFee(cepDigits: string): number {
-  if (cepDigits.length < 2) return 18.9;
-  const firstDigit = Number(cepDigits[0]);
-  if (firstDigit <= 1) return 14.9;
-  if (firstDigit <= 3) return 18.9;
-  if (firstDigit <= 5) return 21.5;
-  if (firstDigit <= 7) return 23.9;
-  return 19.9;
-}
-
 function parseBooleanCell(val: unknown, fallback = false): boolean {
   if (typeof val === 'boolean') return val;
   if (typeof val === 'number') return val !== 0;
@@ -820,6 +810,21 @@ async function hydrateOrderRow(
       paidAt?: string;
     };
     erpPayload?: Record<string, unknown>;
+    deliveryConfirmation?: {
+      confirmed: true;
+      statusLabel: 'Entrega confirmada pelo cliente';
+      confirmedAt: string;
+      previousStatus: string;
+      erpSyncStatus: 'pending_erp_connection';
+      erpPreparedPayload: Record<string, unknown>;
+    };
+    review?: {
+      rating: 1 | 2 | 3 | 4 | 5;
+      comment?: string;
+      submittedAt: string;
+      orderId: string;
+      orderCode: string;
+    };
   } | null>(readField(row, pedidosMeta, ['eventosrastreio', 'observacoes']), null);
 
   const statusText = String(
@@ -986,6 +991,10 @@ async function hydrateOrderRow(
     },
     payment,
     currentStepIndex,
+    ...(eventosJson?.deliveryConfirmation
+      ? { deliveryConfirmation: eventosJson.deliveryConfirmation }
+      : {}),
+    ...(eventosJson?.review ? { review: eventosJson.review } : {}),
     timeline: buildTimeline(currentStepIndex, createdAt),
     isDemonstrativeTracking: true as const,
     erpPayload,
@@ -1614,12 +1623,10 @@ nocodbRouter.post(
       const discountAmount = isEligibleFirstPurchase
         ? Math.round(subtotal * 0.05 * 100) / 100
         : 0;
-      const shippingFee = isEligibleFirstPurchase
-        ? 0
-        : simulateShippingFee(cepDigits);
+      const shippingFee = 0;
       const total = Math.max(
         0,
-        Math.round((subtotal - discountAmount + shippingFee) * 100) / 100
+        Math.round((subtotal - discountAmount) * 100) / 100
       );
 
       // 3. Reuse matching Address or create new Address in Enderecos
@@ -2168,6 +2175,227 @@ nocodbRouter.patch(
         id,
         currentStepIndex: stepIndex,
         status: ORDER_TIMELINE_STEPS[stepIndex],
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+async function verifyOrderOwnershipIfProvided(
+  orderId: string,
+  customerId?: string,
+  customerEmail?: string
+): Promise<boolean> {
+  const cleanCustomerId = sanitizeString(customerId, 64);
+  const cleanEmail = sanitizeString(customerEmail, 160).toLowerCase();
+  if (!cleanCustomerId && !cleanEmail) return true;
+
+  const linkedClients = await listLinkedRecords({
+    sourceTable: 'pedidos',
+    sourceRecordId: orderId,
+    targetTable: 'clientes',
+    linkAliasHints: ['cliente', 'clientes'],
+    limit: 1,
+  });
+  const clientRow = linkedClients[0];
+  if (!clientRow) return true;
+
+  const clientesMeta = await getTableMeta('clientes');
+  const linkedPk = getRecordPk(clientRow, clientesMeta);
+  const linkedEmail = sanitizeString(
+    String(
+      readField(clientRow, clientesMeta, ['email', 'emailcliente', 'mail']) ?? ''
+    ),
+    160
+  ).toLowerCase();
+
+  if (cleanCustomerId && linkedPk && cleanCustomerId === linkedPk) return true;
+  if (cleanEmail && linkedEmail && cleanEmail === linkedEmail) return true;
+  return false;
+}
+
+nocodbRouter.post(
+  '/pedidos/:id/confirmar-entrega',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const id = sanitizeString(req.params.id, 64);
+      if (!id) {
+        res.status(400).json({ error: 'ID do pedido inválido.' });
+        return;
+      }
+
+      const meta = await getTableMeta('pedidos');
+      const { record: existingRow } = await getRecordByPk('pedidos', id);
+      if (!existingRow) {
+        res.status(404).json({ error: 'Pedido não encontrado.' });
+        return;
+      }
+
+      const allowed = await verifyOrderOwnershipIfProvided(
+        id,
+        req.body?.customerId,
+        req.body?.customerEmail
+      );
+      if (!allowed) {
+        res.status(403).json({ error: 'Acesso negado a este pedido.' });
+        return;
+      }
+
+      const existingEvents = parseJsonSafe<Record<string, unknown>>(
+        readField(existingRow, meta, ['eventosrastreio']),
+        {}
+      );
+      const createdAt = String(
+        readField(existingRow, meta, ['datapedido', 'CreatedAt']) ??
+          new Date().toISOString()
+      );
+      const deliveredIdx = ORDER_TIMELINE_STEPS.length - 1;
+      const incomingConf = req.body?.deliveryConfirmation;
+      const confirmedAt = sanitizeString(
+        incomingConf?.confirmedAt,
+        60
+      ) || new Date().toISOString();
+
+      const deliveryConfirmation = {
+        confirmed: true as const,
+        statusLabel: 'Entrega confirmada pelo cliente' as const,
+        confirmedAt,
+        previousStatus: sanitizeString(incomingConf?.previousStatus, 80) || 'Entregue',
+        erpSyncStatus: 'pending_erp_connection' as const,
+        erpPreparedPayload:
+          incomingConf?.erpPreparedPayload &&
+          typeof incomingConf.erpPreparedPayload === 'object'
+            ? incomingConf.erpPreparedPayload
+            : {},
+      };
+
+      await updateRecord('pedidos', id, [
+        { aliases: ['status'], value: 'Entregue' },
+        { aliases: ['statusentrega'], value: 'Entregue' },
+        {
+          aliases: ['eventosrastreio'],
+          value: {
+            ...existingEvents,
+            currentStepIndex: deliveredIdx,
+            timeline: buildTimeline(deliveredIdx, createdAt),
+            deliveryConfirmation,
+          },
+        },
+      ]);
+
+      invalidateCustomerCaches();
+
+      res.json({
+        ok: true,
+        id,
+        deliveryConfirmation,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+nocodbRouter.post(
+  '/pedidos/:id/avaliacao',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const id = sanitizeString(req.params.id, 64);
+      if (!id) {
+        res.status(400).json({ error: 'ID do pedido inválido.' });
+        return;
+      }
+
+      const rawRating = Number(req.body?.rating);
+      if (!Number.isInteger(rawRating) || rawRating < 1 || rawRating > 5) {
+        res.status(400).json({ error: 'Selecione uma nota entre 1 e 5 estrelas.' });
+        return;
+      }
+
+      const comment = sanitizeString(req.body?.comment, 1000);
+
+      const meta = await getTableMeta('pedidos');
+      const { record: existingRow } = await getRecordByPk('pedidos', id);
+      if (!existingRow) {
+        res.status(404).json({ error: 'Pedido não encontrado.' });
+        return;
+      }
+
+      const allowed = await verifyOrderOwnershipIfProvided(
+        id,
+        req.body?.customerId,
+        req.body?.customerEmail
+      );
+      if (!allowed) {
+        res.status(403).json({ error: 'Acesso negado a este pedido.' });
+        return;
+      }
+
+      const existingEvents = parseJsonSafe<Record<string, unknown>>(
+        readField(existingRow, meta, ['eventosrastreio']),
+        {}
+      );
+      const existingConf = existingEvents.deliveryConfirmation as
+        | { confirmed?: boolean }
+        | undefined;
+      const statusText = String(
+        readField(existingRow, meta, ['status']) ?? ''
+      )
+        .trim()
+        .toLowerCase();
+
+      if (!existingConf?.confirmed && !statusText.includes('entregue')) {
+        res.status(400).json({
+          error: 'Confirme a entrega do pedido antes de enviar sua avaliação.',
+        });
+        return;
+      }
+
+      if (existingEvents.review) {
+        res.status(409).json({
+          error: 'Este pedido já foi avaliado.',
+          review: existingEvents.review,
+        });
+        return;
+      }
+
+      const orderCode =
+        sanitizeString(
+          String(
+            readField(existingRow, meta, [
+              'numeropedido',
+              'idpedidoexterno',
+              'codigo',
+            ]) ?? ''
+          ),
+          40
+        ) || `IE-${id}`;
+
+      const review = {
+        rating: rawRating as 1 | 2 | 3 | 4 | 5,
+        ...(comment ? { comment } : {}),
+        submittedAt: new Date().toISOString(),
+        orderId: id,
+        orderCode,
+      };
+
+      await updateRecord('pedidos', id, [
+        {
+          aliases: ['eventosrastreio'],
+          value: {
+            ...existingEvents,
+            review,
+          },
+        },
+      ]);
+
+      invalidateCustomerCaches();
+
+      res.status(201).json({
+        ok: true,
+        id,
+        review,
       });
     } catch (err) {
       next(err);

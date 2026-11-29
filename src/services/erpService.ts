@@ -189,15 +189,19 @@ export function getOrderCurrentStatus(order: Order): OrderTimelineStatus {
 
 /**
  * Regra de confirmação de entrega:
- * O botão "Confirmar recebimento" só aparece quando o pedido estiver com status
- * "Saiu para entrega" ou "Entregue" e ainda não tiver sido confirmado.
+ * O botão "Confirmar entrega" fica disponível enquanto o pedido ainda não tiver
+ * a entrega confirmada pelo cliente.
  */
 export function canCustomerConfirmDelivery(order: Order): boolean {
-  if (order.deliveryConfirmation?.confirmed) return false;
-  const currentStatus = getOrderCurrentStatus(order);
-  return (
-    currentStatus === 'Saiu para entrega' || currentStatus === 'Entregue'
-  );
+  return !order.deliveryConfirmation?.confirmed;
+}
+
+/**
+ * Regra de avaliação do pedido:
+ * Só permite avaliar após o cliente confirmar a entrega e caso ainda não tenha avaliado.
+ */
+export function canCustomerReviewOrder(order: Order): boolean {
+  return Boolean(order.deliveryConfirmation?.confirmed) && !order.review;
 }
 
 /**

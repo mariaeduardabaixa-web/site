@@ -68,9 +68,6 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   );
   const [city, setCity] = useState(defaultAddr?.city ?? '');
   const [stateUf, setStateUf] = useState(defaultAddr?.state ?? '');
-  const [shippingCalculated, setShippingCalculated] = useState(
-    Boolean(defaultAddr?.cep)
-  );
 
   // Payment demo state (never stores full card data)
   const [paymentMethod, setPaymentMethod] =
@@ -109,19 +106,12 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     isDefault: true,
   };
 
-  const hasAddressProvided =
-    shippingCalculated &&
-    cep.replace(/\D/g, '').length >= 8 &&
-    street.trim().length > 1;
-
   const pricing = calculateOrderPricing({
     items,
     customer: identifiedCustomer,
     customerOrders,
     allOrders,
     emailToCheck: email,
-    address: currentAddress,
-    hasAddressProvided,
   });
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -170,23 +160,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         setNeighborhood(addr.neighborhood);
         setCity(addr.city);
         setStateUf(addr.state);
-        setShippingCalculated(true);
       }
     } finally {
       setIsLoggingIn(false);
     }
-  };
-
-  const handleCalculateShipping = () => {
-    setFormError(null);
-    const cleanCep = cep.replace(/\D/g, '');
-    if (cleanCep.length < 8 || !street.trim() || !city.trim() || !stateUf.trim()) {
-      setFormError(
-        'Preencha CEP (8 dígitos), rua, cidade e estado para calcular o frete.'
-      );
-      return;
-    }
-    setShippingCalculated(true);
   };
 
   const handleConfirmOrder = async (e: React.FormEvent) => {
@@ -264,8 +241,6 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       customerOrders,
       allOrders,
       emailToCheck: email,
-      address: currentAddress,
-      hasAddressProvided: true,
     });
 
     const existingByEmail = storageService.findCustomerByEmail(email);
@@ -381,7 +356,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
           onSubmit={handleConfirmOrder}
           className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
         >
-          {/* Coluna Esquerda: Cadastro/Login, Endereço/Frete e Pagamento */}
+          {/* Coluna Esquerda: Cadastro/Login, Endereço e Pagamento */}
           <div className="lg:col-span-7 space-y-6">
             {/* 1. Cadastro e Login */}
             <section className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-5">
@@ -501,18 +476,15 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               )}
             </section>
 
-            {/* 2. Endereço e Frete */}
+            {/* 2. Endereço de entrega */}
             <section className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <MapPin className="w-5 h-5 text-[#536895]" />
                   <h2 className="text-lg font-semibold text-[#181A1F]">
-                    2. Endereço de entrega e frete
+                    2. Endereço de entrega
                   </h2>
                 </div>
-                <span className="text-[11px] font-medium text-[#5A606B]">
-                  Simulação demonstrativa
-                </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-6 gap-4">
@@ -524,10 +496,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     type="text"
                     required
                     value={cep}
-                    onChange={(e) => {
-                      setCep(e.target.value);
-                      setShippingCalculated(false);
-                    }}
+                    onChange={(e) => setCep(e.target.value)}
                     placeholder="01310-100"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm font-mono focus:outline-none focus:border-[#536895]"
                   />
@@ -612,39 +581,6 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm uppercase focus:outline-none focus:border-[#536895]"
                   />
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#F2EFE4]">
-                <button
-                  type="button"
-                  onClick={handleCalculateShipping}
-                  className="px-4 py-2 rounded-xl border border-[#536895] text-xs font-semibold text-[#536895] hover:bg-[#536895]/8 transition-colors"
-                >
-                  Calcular frete
-                </button>
-
-                {hasAddressProvided ? (
-                  <div className="text-xs text-[#181A1F]">
-                    {pricing.freeShippingApplied ? (
-                      <span className="font-semibold text-[#536895]">
-                        Frete grátis aplicado na 1ª compra (R$ 0,00) · Prazo
-                        simulado: 4 a 6 dias úteis
-                      </span>
-                    ) : (
-                      <span>
-                        Frete padrão simulado:{' '}
-                        <strong className="font-mono">
-                          {formatBRL(pricing.shippingFee)}
-                        </strong>{' '}
-                        · Prazo simulado: 4 a 6 dias úteis
-                      </span>
-                    )}
-                  </div>
-                ) : (
-                  <span className="text-xs text-[#5A606B]">
-                    Informe seu endereço e clique em Calcular frete.
-                  </span>
-                )}
               </div>
             </section>
 
@@ -812,7 +748,6 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                 </div>
                 <ul className="text-xs text-[#181A1F] space-y-1 pl-6 list-disc">
                   <li>Desconto de 5% aplicado.</li>
-                  <li>Frete grátis aplicado.</li>
                 </ul>
               </div>
             ) : (
@@ -821,7 +756,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               </div>
             )}
 
-            {/* 1. Subtotal, 2. Desconto, 3. Frete, 4. Total final */}
+            {/* 1. Subtotal, 2. Desconto, 3. Total final */}
             <div className="space-y-2.5 text-sm pt-1">
               <div className="flex justify-between">
                 <span className="text-[#5A606B]">
@@ -847,26 +782,9 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                 </span>
               </div>
 
-              <div className="flex justify-between">
-                <span className="text-[#5A606B]">3. Frete</span>
-                <span
-                  className={`font-mono font-medium tabular-nums ${
-                    pricing.freeShippingApplied
-                      ? 'text-[#536895] font-semibold'
-                      : 'text-[#181A1F]'
-                  }`}
-                >
-                  {pricing.freeShippingApplied
-                    ? `${formatBRL(0)} (Grátis)`
-                    : hasAddressProvided
-                      ? formatBRL(pricing.shippingFee)
-                      : `${formatBRL(pricing.shippingFee)} (estimado)`}
-                </span>
-              </div>
-
               <div className="pt-3 border-t border-[#E5E2D8] flex justify-between items-baseline">
                 <span className="font-semibold text-[#181A1F]">
-                  4. Total final
+                  3. Total final
                 </span>
                 <span className="text-2xl font-semibold text-[#181A1F] font-mono tabular-nums">
                   {formatBRL(pricing.total)}

@@ -12,6 +12,7 @@ import {
   Paperclip,
   Plus,
   ShoppingBag,
+  Star,
   Trash2,
   Truck,
   User,
@@ -132,7 +133,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   >([]);
   const [ticketSuccess, setTicketSuccess] = useState(false);
 
-  // Confirmação de recebimento pelo cliente (preparada para ERP/WMS)
+  // Confirmação de entrega e avaliação do pedido pelo cliente
   const [confirmDeliveryOrder, setConfirmDeliveryOrder] =
     useState<Order | null>(null);
   const [deliveryConfirmSuccess, setDeliveryConfirmSuccess] = useState<{
@@ -140,6 +141,18 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     orderCode: string;
     confirmedAt: string;
     message: string;
+  } | null>(null);
+  const [reviewModalOrder, setReviewModalOrder] = useState<Order | null>(null);
+  const [reviewStars, setReviewStars] = useState<number>(0);
+  const [reviewHoverStars, setReviewHoverStars] = useState<number>(0);
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewThankYou, setReviewThankYou] = useState<{
+    orderId: string;
+    orderCode: string;
+    rating: number;
+    comment?: string;
   } | null>(null);
 
   const selectedOrder =
@@ -342,9 +355,8 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     onOrdersChange();
   };
 
-  // [INTEGRAÇÃO FUTURA ERP/WMS]: Ao confirmar o recebimento, grava data/hora localmente
-  // e gera o payload `CUSTOMER_DELIVERY_CONFIRMED` pronto para disparo futuro ao ERP/WMS.
-  const handleConfirmDelivery = (order: Order) => {
+  // Registra o pedido como entregue e abre a tela de avaliação do pedido
+  const handleConfirmDelivery = async (order: Order) => {
     const result = storageService.confirmOrderDelivery(order.id);
     setConfirmDeliveryOrder(null);
 
@@ -357,11 +369,101 @@ export const AccountPage: React.FC<AccountPageProps> = ({
         confirmedAt: result.order.deliveryConfirmation.confirmedAt,
         message:
           result.syncMessage ??
-          'Recebimento confirmado com sucesso e preparado para registro futuro no ERP/WMS.',
+          'Entrega confirmada com sucesso! Pedido registrado como entregue.',
       });
+
+      try {
+        await apiClient.confirmDelivery(result.order.id, {
+          customerId: customer?.id,
+          customerEmail: customer?.email,
+          deliveryConfirmation: result.order.deliveryConfirmation,
+        });
+      } catch {
+        // Mantém confirmação persistida localmente se NocoDB não estiver configurado
+      }
+
+      if (!result.order.review) {
+        setReviewStars(0);
+        setReviewHoverStars(0);
+        setReviewComment('');
+        setReviewError(null);
+        setReviewThankYou(null);
+        setReviewModalOrder(result.order);
+      }
     }
 
     onOrdersChange();
+  };
+
+  const openOrderReview = (order: Order) => {
+    if (!order.deliveryConfirmation?.confirmed || order.review) return;
+    setReviewStars(0);
+    setReviewHoverStars(0);
+    setReviewComment('');
+    setReviewError(null);
+    setReviewThankYou(null);
+    setReviewModalOrder(order);
+  };
+
+  const handleSubmitOrderReview = async (
+    targetOrder: Order,
+    e?: React.FormEvent
+  ) => {
+    if (e) e.preventDefault();
+    setReviewError(null);
+
+    if (!targetOrder.deliveryConfirmation?.confirmed) {
+      setReviewError(
+        'É necessário confirmar a entrega do pedido antes de enviar uma avaliação.'
+      );
+      return;
+    }
+
+    if (reviewStars < 1 || reviewStars > 5) {
+      setReviewError('Selecione de 1 a 5 estrelas para avaliar seu pedido.');
+      return;
+    }
+
+    setReviewSubmitting(true);
+    const safeRating = reviewStars as 1 | 2 | 3 | 4 | 5;
+    const trimmedComment = reviewComment.trim();
+
+    try {
+      const localResult = storageService.submitOrderReview(
+        targetOrder.id,
+        safeRating,
+        trimmedComment
+      );
+
+      if (localResult.error && !localResult.review) {
+        setReviewError(localResult.error);
+        return;
+      }
+
+      try {
+        await apiClient.submitOrderReview(targetOrder.id, {
+          rating: safeRating,
+          comment: trimmedComment || undefined,
+          customerId: customer?.id,
+          customerEmail: customer?.email,
+        });
+      } catch {
+        // Mantém avaliação vinculada localmente se NocoDB não estiver disponível
+      }
+
+      setReviewThankYou({
+        orderId: targetOrder.id,
+        orderCode: targetOrder.code,
+        rating: safeRating,
+        comment: trimmedComment || undefined,
+      });
+      setReviewStars(0);
+      setReviewHoverStars(0);
+      setReviewComment('');
+      onOrdersChange();
+    } finally {
+      setReviewSubmitting(false);
+    }
   };
 
   const handleAttachImages = async (files: FileList | null) => {
@@ -564,11 +666,11 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                     <Gift className="w-5 h-5 text-[#536895] shrink-0 mt-0.5" />
                     <div className="text-xs">
                       <p className="font-semibold text-[#181A1F]">
-                        Promoção de primeira compra (5% de desconto + frete grátis)
+                        Promoção de primeira compra (5% de desconto)
                       </p>
                       <p className="mt-0.5 text-[#5A606B]">
                         {customer.hasUsedFirstPurchasePromo || orders.length > 0
-                          ? 'Benefício já utilizado em sua primeira compra confirmada. Nas compras seguintes, o frete é calculado normalmente.'
+                          ? 'Benefício já utilizado em sua primeira compra confirmada.'
                           : 'Benefício disponível! Será aplicado automaticamente na finalização do seu primeiro pedido.'}
                       </p>
                     </div>
@@ -761,7 +863,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                       </h2>
                       <p className="text-sm text-[#5A606B]">
                         Crie sua primeira ecobag no estúdio 3D para aproveitar
-                        5% de desconto + frete grátis.
+                        5% de desconto na primeira compra.
                       </p>
                       <button
                         type="button"
@@ -812,6 +914,11 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                     >
                                       {ordStatus}
                                     </span>
+                                    {ord.review && (
+                                      <span className="ml-2 inline-flex items-center gap-1 text-[#C8984C] font-semibold">
+                                        · ★ {ord.review.rating}/5
+                                      </span>
+                                    )}
                                   </p>
                                 </div>
                                 <span className="text-sm font-semibold font-mono tabular-nums text-[#181A1F]">
@@ -893,49 +1000,197 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1F5E3B] text-white text-xs font-semibold hover:bg-[#184B2E] transition-colors"
                                   >
                                     <PackageCheck className="w-4 h-4" />
-                                    Confirmar recebimento
+                                    Confirmar entrega
                                   </button>
                                 )}
                               </div>
                             </div>
 
-                            {/* Mensagem de sucesso / registro da confirmação de recebimento */}
+                            {/* Mensagem de sucesso / registro da confirmação de entrega */}
                             {(deliveryConfirmSuccess?.orderId ===
                               selectedOrder.id ||
                               selectedOrder.deliveryConfirmation?.confirmed) && (
                               <div
                                 role="status"
-                                className="rounded-xl border border-[#1F5E3B]/30 bg-[#1F5E3B]/8 p-4 flex items-start gap-3"
+                                className="rounded-xl border border-[#1F5E3B]/30 bg-[#1F5E3B]/8 p-4 flex flex-wrap items-center justify-between gap-3"
                               >
-                                <CheckCircle2 className="w-5 h-5 text-[#1F5E3B] shrink-0 mt-0.5" />
-                                <div className="space-y-1 text-xs">
-                                  <p className="font-semibold text-[#184B2E]">
-                                    {deliveryConfirmSuccess?.orderId ===
-                                    selectedOrder.id
-                                      ? 'Recebimento confirmado com sucesso!'
-                                      : 'Entrega confirmada pelo cliente'}
-                                  </p>
-                                  <p className="text-[#2D3139]">
-                                    Status atualizado para{' '}
-                                    <strong>
-                                      Entrega confirmada pelo cliente
-                                    </strong>{' '}
-                                    em{' '}
-                                    <strong className="font-mono">
-                                      {formatDateTimeBR(
-                                        selectedOrder.deliveryConfirmation
-                                          ?.confirmedAt ??
-                                          deliveryConfirmSuccess?.confirmedAt
-                                      )}
-                                    </strong>
-                                    .
-                                  </p>
-                                  <p className="text-[#5A606B]">
-                                    Confirmação registrada no histórico do
-                                    pedido e preparada para envio futuro ao
-                                    ERP/WMS da Inside Ecobag.
-                                  </p>
+                                <div className="flex items-start gap-3">
+                                  <CheckCircle2 className="w-5 h-5 text-[#1F5E3B] shrink-0 mt-0.5" />
+                                  <div className="space-y-1 text-xs">
+                                    <p className="font-semibold text-[#184B2E]">
+                                      Pedido entregue com sucesso!
+                                    </p>
+                                    <p className="text-[#2D3139]">
+                                      Entrega confirmada em{' '}
+                                      <strong className="font-mono">
+                                        {formatDateTimeBR(
+                                          selectedOrder.deliveryConfirmation
+                                            ?.confirmedAt ??
+                                            deliveryConfirmSuccess?.confirmedAt
+                                        )}
+                                      </strong>
+                                      .
+                                    </p>
+                                  </div>
                                 </div>
+
+                                {isDeliveryConfirmed && !selectedOrder.review && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openOrderReview(selectedOrder)
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
+                                  >
+                                    <Star className="w-3.5 h-3.5 fill-current" />
+                                    Avaliar pedido
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Avaliação do pedido (exclusiva após confirmação de entrega) */}
+                            {isDeliveryConfirmed && (
+                              <div className="rounded-xl border border-[#E5E2D8] bg-[#FAF9F5] p-5 space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <h4 className="text-sm font-semibold text-[#181A1F] flex items-center gap-2">
+                                    <Star className="w-4 h-4 text-[#C8984C] fill-[#C8984C]" />
+                                    Avaliação do pedido {selectedOrder.code}
+                                  </h4>
+                                  {selectedOrder.review && (
+                                    <span className="text-[11px] font-mono text-[#5A606B]">
+                                      Enviada em{' '}
+                                      {formatDateTimeBR(
+                                        selectedOrder.review.submittedAt
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {selectedOrder.review ? (
+                                  <div className="space-y-2.5">
+                                    <div
+                                      className="flex items-center gap-1"
+                                      aria-label={`Nota ${selectedOrder.review.rating} de 5 estrelas`}
+                                    >
+                                      {[1, 2, 3, 4, 5].map((starValue) => (
+                                        <Star
+                                          key={starValue}
+                                          className={`w-5 h-5 ${
+                                            starValue <=
+                                            selectedOrder.review!.rating
+                                              ? 'text-[#C8984C] fill-[#C8984C]'
+                                              : 'text-[#DBD6BE]'
+                                          }`}
+                                        />
+                                      ))}
+                                      <span className="ml-2 text-xs font-semibold text-[#181A1F]">
+                                        {selectedOrder.review.rating} de 5
+                                        estrelas
+                                      </span>
+                                    </div>
+
+                                    {selectedOrder.review.comment && (
+                                      <p className="text-xs text-[#2D3139] bg-white rounded-lg border border-[#E5E2D8] p-3">
+                                        &ldquo;{selectedOrder.review.comment}
+                                        &rdquo;
+                                      </p>
+                                    )}
+
+                                    <p className="text-xs font-medium text-[#1F5E3B]">
+                                      Obrigada por avaliar sua experiência com a
+                                      Inside Ecobag!
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <form
+                                    onSubmit={(e) =>
+                                      handleSubmitOrderReview(selectedOrder, e)
+                                    }
+                                    className="space-y-3"
+                                  >
+                                    <p className="text-xs text-[#5A606B]">
+                                      Como foi receber sua ecobag? Selecione de
+                                      1 a 5 estrelas para avaliar sua
+                                      experiência.
+                                    </p>
+
+                                    <div className="flex items-center gap-1.5">
+                                      {[1, 2, 3, 4, 5].map((starValue) => {
+                                        const active =
+                                          starValue <=
+                                          (reviewHoverStars || reviewStars);
+                                        return (
+                                          <button
+                                            key={starValue}
+                                            type="button"
+                                            onMouseEnter={() =>
+                                              setReviewHoverStars(starValue)
+                                            }
+                                            onMouseLeave={() =>
+                                              setReviewHoverStars(0)
+                                            }
+                                            onClick={() =>
+                                              setReviewStars(starValue)
+                                            }
+                                            aria-label={`${starValue} ${
+                                              starValue === 1
+                                                ? 'estrela'
+                                                : 'estrelas'
+                                            }`}
+                                            className="p-1 rounded-lg transition-transform hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#536895]"
+                                          >
+                                            <Star
+                                              className={`w-7 h-7 transition-colors ${
+                                                active
+                                                  ? 'text-[#C8984C] fill-[#C8984C]'
+                                                  : 'text-[#DBD6BE] hover:text-[#C8984C]'
+                                              }`}
+                                            />
+                                          </button>
+                                        );
+                                      })}
+                                      {reviewStars > 0 && (
+                                        <span className="ml-2 text-xs font-semibold text-[#181A1F]">
+                                          {reviewStars} de 5 estrelas
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div>
+                                      <label className="block text-xs font-medium text-[#5A606B] mb-1">
+                                        Comentário (opcional)
+                                      </label>
+                                      <textarea
+                                        rows={2}
+                                        value={reviewComment}
+                                        onChange={(e) =>
+                                          setReviewComment(e.target.value)
+                                        }
+                                        placeholder="Conte como foi sua experiência com a Inside Ecobag..."
+                                        className="w-full rounded-xl border border-[#DBD6BE] bg-white px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
+                                      />
+                                    </div>
+
+                                    {reviewError && (
+                                      <p className="text-xs text-red-700">
+                                        {reviewError}
+                                      </p>
+                                    )}
+
+                                    <button
+                                      type="submit"
+                                      disabled={
+                                        reviewSubmitting || reviewStars < 1
+                                      }
+                                      className="px-4 py-2 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-50"
+                                    >
+                                      {reviewSubmitting
+                                        ? 'Enviando avaliação...'
+                                        : 'Enviar avaliação'}
+                                    </button>
+                                  </form>
+                                )}
                               </div>
                             )}
 
@@ -1116,14 +1371,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                       -
                                       {formatBRL(
                                         selectedOrder.pricing.discountAmount
-                                      )}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-[#5A606B]">Frete</span>
-                                    <span className="font-mono tabular-nums">
-                                      {formatBRL(
-                                        selectedOrder.pricing.shippingFee
                                       )}
                                     </span>
                                   </div>
@@ -1339,7 +1586,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
         )}
       </main>
 
-      {/* Modal de confirmação de recebimento do pedido */}
+      {/* Modal de confirmação de entrega do pedido */}
       {confirmDeliveryOrder && (
         <div
           role="dialog"
@@ -1357,7 +1604,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   id="confirm-delivery-title"
                   className="text-base font-semibold text-[#181A1F]"
                 >
-                  Confirmar recebimento
+                  Confirmar entrega
                 </h3>
               </div>
               <button
@@ -1372,17 +1619,15 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
             <div className="space-y-2 text-sm text-[#2D3139]">
               <p>
-                Você realmente recebeu o pedido{' '}
+                Você já recebeu o pedido{' '}
                 <strong className="font-mono text-[#181A1F]">
                   {confirmDeliveryOrder.code}
                 </strong>
                 ?
               </p>
               <p className="text-xs text-[#5A606B]">
-                Ao confirmar, o status será alterado para{' '}
-                <strong>Entrega confirmada pelo cliente</strong> com registro de
-                data e horário no histórico. Esta confirmação é definitiva e não
-                poderá ser refeita.
+                Ao confirmar, o pedido será registrado como{' '}
+                <strong>entregue</strong> e você poderá avaliar sua experiência.
               </p>
             </div>
 
@@ -1399,9 +1644,168 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 onClick={() => handleConfirmDelivery(confirmDeliveryOrder)}
                 className="px-4 py-2 rounded-xl bg-[#1F5E3B] text-white text-xs font-semibold hover:bg-[#184B2E] transition-colors"
               >
-                Sim, recebi o pedido
+                Confirmar entrega
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Tela de avaliação do pedido (exibida após confirmar entrega) */}
+      {reviewModalOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="order-review-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white border border-[#E5E2D8] p-6 shadow-xl space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#C8984C]/15 text-[#C8984C] flex items-center justify-center shrink-0">
+                  <Star className="w-5 h-5 fill-[#C8984C]" />
+                </div>
+                <div>
+                  <h3
+                    id="order-review-title"
+                    className="text-base font-semibold text-[#181A1F]"
+                  >
+                    Avalie seu pedido
+                  </h3>
+                  <p className="text-xs text-[#5A606B] font-mono">
+                    Pedido {reviewModalOrder.code}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewModalOrder(null)}
+                aria-label="Fechar avaliação"
+                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF9F5]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {reviewThankYou?.orderId === reviewModalOrder.id ? (
+              <div className="space-y-4 py-2 text-center">
+                <div className="w-12 h-12 rounded-2xl bg-[#1F5E3B]/10 text-[#1F5E3B] flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h4 className="text-base font-semibold text-[#181A1F]">
+                    Obrigada por avaliar sua experiência com a Inside Ecobag!
+                  </h4>
+                  <p className="text-xs text-[#5A606B]">
+                    Sua nota de{' '}
+                    <strong>{reviewThankYou.rating} de 5 estrelas</strong> foi
+                    vinculada ao pedido{' '}
+                    <span className="font-mono font-semibold text-[#181A1F]">
+                      {reviewThankYou.orderCode}
+                    </span>
+                    .
+                  </p>
+                </div>
+                <div className="flex justify-center gap-1">
+                  {[1, 2, 3, 4, 5].map((starValue) => (
+                    <Star
+                      key={starValue}
+                      className={`w-6 h-6 ${
+                        starValue <= reviewThankYou.rating
+                          ? 'text-[#C8984C] fill-[#C8984C]'
+                          : 'text-[#DBD6BE]'
+                      }`}
+                    />
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReviewModalOrder(null)}
+                  className="w-full py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
+                >
+                  Concluir
+                </button>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => handleSubmitOrderReview(reviewModalOrder, e)}
+                className="space-y-4"
+              >
+                <div className="space-y-2">
+                  <p className="text-sm text-[#2D3139]">
+                    Como foi sua experiência com a Inside Ecobag?
+                  </p>
+                  <div className="flex items-center justify-center gap-2 py-2">
+                    {[1, 2, 3, 4, 5].map((starValue) => {
+                      const active =
+                        starValue <= (reviewHoverStars || reviewStars);
+                      return (
+                        <button
+                          key={starValue}
+                          type="button"
+                          onMouseEnter={() => setReviewHoverStars(starValue)}
+                          onMouseLeave={() => setReviewHoverStars(0)}
+                          onClick={() => setReviewStars(starValue)}
+                          aria-label={`${starValue} ${
+                            starValue === 1 ? 'estrela' : 'estrelas'
+                          }`}
+                          className="p-1.5 rounded-xl transition-transform hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#536895]"
+                        >
+                          <Star
+                            className={`w-8 h-8 transition-colors ${
+                              active
+                                ? 'text-[#C8984C] fill-[#C8984C]'
+                                : 'text-[#DBD6BE] hover:text-[#C8984C]'
+                            }`}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-center text-xs font-medium text-[#5A606B]">
+                    {reviewStars > 0
+                      ? `${reviewStars} de 5 ${
+                          reviewStars === 1 ? 'estrela' : 'estrelas'
+                        }`
+                      : 'Toque nas estrelas para escolher sua nota'}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#5A606B] mb-1">
+                    Comentário (opcional)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={reviewComment}
+                    onChange={(e) => setReviewComment(e.target.value)}
+                    placeholder="Escreva um comentário sobre a sua ecobag ou atendimento..."
+                    className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                  />
+                </div>
+
+                {reviewError && (
+                  <p className="text-xs text-red-700">{reviewError}</p>
+                )}
+
+                <div className="flex items-center justify-end gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setReviewModalOrder(null)}
+                    className="px-4 py-2 rounded-xl border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
+                  >
+                    Agora não
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={reviewSubmitting || reviewStars < 1}
+                    className="px-5 py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-50"
+                  >
+                    {reviewSubmitting ? 'Enviando...' : 'Enviar avaliação'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

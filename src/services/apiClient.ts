@@ -5,6 +5,8 @@ import {
   CartItem,
   CustomerProfile,
   Order,
+  OrderDeliveryConfirmation,
+  OrderReview,
   PaymentMethod,
 } from '../types';
 
@@ -204,6 +206,38 @@ export const apiClient = {
     return apiFetch(`/api/pedidos/${encodeURIComponent(orderId)}/etapa`, {
       method: 'PATCH',
       body: JSON.stringify({ stepIndex }),
+    });
+  },
+
+  async confirmDelivery(
+    orderId: string,
+    payload: {
+      customerId?: string;
+      customerEmail?: string;
+      deliveryConfirmation: OrderDeliveryConfirmation;
+    }
+  ): Promise<{ ok: boolean; id: string; deliveryConfirmation: OrderDeliveryConfirmation }> {
+    return apiFetch(
+      `/api/pedidos/${encodeURIComponent(orderId)}/confirmar-entrega`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async submitOrderReview(
+    orderId: string,
+    payload: {
+      rating: 1 | 2 | 3 | 4 | 5;
+      comment?: string;
+      customerId?: string;
+      customerEmail?: string;
+    }
+  ): Promise<{ ok: boolean; id: string; review: OrderReview }> {
+    return apiFetch(`/api/pedidos/${encodeURIComponent(orderId)}/avaliacao`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 };
