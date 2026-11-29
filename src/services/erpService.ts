@@ -72,55 +72,61 @@ export function buildErpTimelineFromStep(
   activeStepIndex: number,
   createdAtIso: string,
   deliveryConfirmation?: OrderDeliveryConfirmation,
-  source: OrderTimelineEntry['source'] = 'erp_wms_demo',
+  source: OrderTimelineEntry['source'] = 'erp_wms_sync',
   existingTimeline?: OrderTimelineEntry[]
 ): OrderTimelineEntry[] {
-  const safeIdx = Math.max(
-    0,
-    Math.min(ORDER_TIMELINE_STEPS.length - 1, Math.round(activeStepIndex))
-  );
-  const baseMs = Number.isNaN(new Date(createdAtIso).getTime())
-    ? Date.now()
-    : new Date(createdAtIso).getTime();
+  const isConfirmed = Boolean(deliveryConfirmation?.confirmed);
+  const safeIdx = isConfirmed
+    ? ERP_STATUS_CATALOG.length - 1
+    : Math.max(0, Math.min(ORDER_TIMELINE_STEPS.length - 1, Math.round(activeStepIndex)));
 
-  const steps: OrderTimelineEntry[] = ERP_STATUS_CATALOG.map((def, idx) => {
+  const cleanLegacyNote = (note?: string): string | undefined => {
+    if (!note) return undefined;
+    if (/demonstrativ|erp\/wms|modo demo/i.test(note)) return undefined;
+    return note;
+  };
+
+  return ERP_STATUS_CATALOG.map((def, idx) => {
     const prev = existingTimeline?.find((e) => e.status === def.label);
     const completed = idx <= safeIdx;
+    const isFinalDeliveredByCustomer =
+      isConfirmed && idx === ERP_STATUS_CATALOG.length - 1;
+
+    const hasRealTimestamp =
+      Boolean(prev?.timestamp) && prev?.source !== 'erp_wms_demo';
+
+    let timestamp: string | undefined;
+    if (completed) {
+      if (isFinalDeliveredByCustomer && deliveryConfirmation?.confirmedAt) {
+        timestamp = deliveryConfirmation.confirmedAt;
+      } else if (hasRealTimestamp) {
+        timestamp = prev?.timestamp;
+      } else if (idx === 0) {
+        timestamp = createdAtIso;
+      }
+    }
+
     return {
       step: idx + 1,
-      erpCode: def.code,
+      erpCode: isFinalDeliveredByCustomer
+        ? 'ENTREGA_CONFIRMADA_CLIENTE'
+        : def.code,
       status: def.label,
       completed,
-      timestamp: completed
-        ? prev?.timestamp || new Date(baseMs + idx * 1800 * 1000).toISOString()
-        : undefined,
-      note:
-        prev?.note ||
-        (idx === safeIdx && !deliveryConfirmation?.confirmed
-          ? 'Etapa atual sincronizada em modo demonstrativo (pronta para ERP/WMS)'
-          : undefined),
-      source: prev?.source || source,
+      timestamp,
+      note: isFinalDeliveredByCustomer
+        ? 'Entrega confirmada pelo cliente.'
+        : cleanLegacyNote(prev?.note),
+      source: isFinalDeliveredByCustomer
+        ? 'customer_confirmation'
+        : prev?.source || source,
     };
   });
-
-  if (deliveryConfirmation?.confirmed) {
-    steps.push({
-      step: ERP_STATUS_CATALOG.length + 1,
-      erpCode: 'ENTREGA_CONFIRMADA_CLIENTE',
-      status: CLIENT_DELIVERY_CONFIRMED_STATUS,
-      completed: true,
-      timestamp: deliveryConfirmation.confirmedAt,
-      note: 'Recebimento confirmado pelo cliente. Registro preparado para envio futuro ao ERP/WMS.',
-      source: 'customer_confirmation',
-    });
-  }
-
-  return steps;
 }
 
 /**
- * Converte pedidos vindos de fontes legadas/NocoDB (8 etapas) ou já no formato ERP/WMS
- * para a linha do tempo unificada de 13 etapas + confirmação do cliente.
+ * Converte pedidos vindos de fontes legadas ou já no formato atual
+ * para a linha do tempo unificada de 13 etapas.
  */
 export function normalizeOrderForErpView(order: Order): Order {
   const alreadyModern =
@@ -151,25 +157,22 @@ export function normalizeOrderForErpView(order: Order): Order {
     }
   }
 
-  const safeIdx = Math.max(
-    0,
-    Math.min(ERP_STATUS_CATALOG.length - 1, resolvedStepIndex)
-  );
-  const def = getErpDefinitionByStep(safeIdx);
   const isConfirmed = Boolean(order.deliveryConfirmation?.confirmed);
+  const safeIdx = isConfirmed
+    ? ERP_STATUS_CATALOG.length - 1
+    : Math.max(0, Math.min(ERP_STATUS_CATALOG.length - 1, resolvedStepIndex));
+  const def = getErpDefinitionByStep(safeIdx);
 
   return {
     ...order,
     currentStepIndex: safeIdx,
     erpStatusCode: isConfirmed ? 'ENTREGA_CONFIRMADA_CLIENTE' : def.code,
-    erpStatusLabel: isConfirmed
-      ? CLIENT_DELIVERY_CONFIRMED_STATUS
-      : def.label,
+    erpStatusLabel: isConfirmed ? 'Entregue' : def.label,
     timeline: buildErpTimelineFromStep(
       safeIdx,
       order.createdAt,
       order.deliveryConfirmation,
-      'erp_wms_demo',
+      'erp_wms_sync',
       alreadyModern ? order.timeline : undefined
     ),
   };
@@ -177,9 +180,12 @@ export function normalizeOrderForErpView(order: Order): Order {
 
 export function getOrderCurrentStatus(order: Order): OrderTimelineStatus {
   if (order.deliveryConfirmation?.confirmed) {
-    return CLIENT_DELIVERY_CONFIRMED_STATUS;
+    return 'Entregue';
   }
-  if (order.erpStatusLabel) {
+  if (
+    order.erpStatusLabel &&
+    order.erpStatusLabel !== CLIENT_DELIVERY_CONFIRMED_STATUS
+  ) {
     return order.erpStatusLabel;
   }
   return (
@@ -237,9 +243,7 @@ export function applyErpStatusUpdateToOrder(
       ? {
           ...entry,
           timestamp: event.updatedAt || entry.timestamp,
-          note:
-            event.note ||
-            'Status atualizado a partir do ERP/WMS da Inside Ecobag',
+          note: event.note || undefined,
           source: 'erp_wms_sync' as const,
         }
       : entry
@@ -293,8 +297,7 @@ export function queueDeliveryConfirmationForErpSync(
   return {
     queued: false,
     status: 'pending_erp_connection',
-    message:
-      'Confirmação registrada localmente em modo demonstrativo e preparada para envio futuro ao ERP/WMS.',
+    message: 'Entrega confirmada com sucesso.',
   };
 }
 

@@ -264,7 +264,7 @@ export interface OrderPaymentInfo {
   label: string;
   last4?: string;
   installments?: number;
-  status: 'Aprovado (Demonstrativo)';
+  status: 'Aprovado' | 'Aprovado (Demonstrativo)';
   paidAt: string;
 }
 

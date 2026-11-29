@@ -216,7 +216,7 @@ export default function App() {
         <div className="bg-[#536895] text-white px-4 py-2.5 text-center text-xs font-medium flex items-center justify-center gap-3">
           <span>
             Pedido <strong className="font-mono">{confirmedBannerCode}</strong>{' '}
-            confirmado com sucesso (modo demonstrativo)!
+            confirmado com sucesso!
           </span>
           <button
             type="button"

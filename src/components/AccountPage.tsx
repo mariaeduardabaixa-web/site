@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
-  Clock,
-  Gift,
+  ChevronDown,
+  ChevronUp,
   LogOut,
   MapPin,
   MessageSquareWarning,
@@ -14,7 +15,6 @@ import {
   ShoppingBag,
   Star,
   Trash2,
-  Truck,
   User,
   X,
 } from 'lucide-react';
@@ -40,6 +40,7 @@ import {
   ComplaintTicket,
   CustomerProfile,
   Order,
+  OrderTimelineEntry,
 } from '../types';
 import { BrandLogo } from './BrandLogo';
 
@@ -71,6 +72,13 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
+function formatDateBR(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('pt-BR');
+}
+
 function formatDateTimeBR(iso?: string): string {
   if (!iso) return '';
   const date = new Date(iso);
@@ -81,6 +89,38 @@ function formatDateTimeBR(iso?: string): string {
     minute: '2-digit',
   });
   return `${datePart} às ${timePart}`;
+}
+
+function cleanPaymentText(value?: string): string {
+  if (!value) return '';
+  return value
+    .replace(/\s*\(Demonstrativo\)/gi, '')
+    .replace(/\s*\(Demo\)/gi, '')
+    .replace(/Pagamento Demonstrativo/gi, 'Pagamento confirmado')
+    .trim();
+}
+
+function getItemPreviewUrl(order: Order, itemIndex: number): string {
+  const item = order.items[itemIndex];
+  const direct = item?.previewDataUrl?.trim();
+  if (direct) return direct;
+  const erpItem = order.erpPayload?.items?.[itemIndex];
+  if (erpItem?.previewImageDataUrl?.trim()) {
+    return erpItem.previewImageDataUrl.trim();
+  }
+  return '';
+}
+
+function summarizeOrderSizes(order: Order): string {
+  if (!order.items.length) return 'Personalizada';
+  const uniqueSizes = Array.from(
+    new Set(order.items.map((item) => BAG_SIZES[item.configuration.size]?.name ?? item.configuration.size))
+  );
+  return uniqueSizes.join(', ');
+}
+
+function getOrderTotalQuantity(order: Order): number {
+  return order.items.reduce((sum, item) => sum + Math.max(1, item.quantity), 0);
 }
 
 export const AccountPage: React.FC<AccountPageProps> = ({
@@ -99,6 +139,17 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(
     highlightedOrderId ?? orders[0]?.id ?? null
   );
+
+  // Selected timeline step for detail inspection
+  const [inspectedStepNumber, setInspectedStepNumber] = useState<number | null>(
+    null
+  );
+  const [mobileExpandedStep, setMobileExpandedStep] = useState<number | null>(
+    null
+  );
+
+  const trackingSectionRef = useRef<HTMLDivElement | null>(null);
+  const detailsSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Quick login / register inside Account area if not signed in
   const [authEmail, setAuthEmail] = useState('');
@@ -133,15 +184,9 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   >([]);
   const [ticketSuccess, setTicketSuccess] = useState(false);
 
-  // Confirmação de entrega e avaliação do pedido pelo cliente
+  // Delivery confirmation and order review
   const [confirmDeliveryOrder, setConfirmDeliveryOrder] =
     useState<Order | null>(null);
-  const [deliveryConfirmSuccess, setDeliveryConfirmSuccess] = useState<{
-    orderId: string;
-    orderCode: string;
-    confirmedAt: string;
-    message: string;
-  } | null>(null);
   const [reviewModalOrder, setReviewModalOrder] = useState<Order | null>(null);
   const [reviewStars, setReviewStars] = useState<number>(0);
   const [reviewHoverStars, setReviewHoverStars] = useState<number>(0);
@@ -157,6 +202,37 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
   const selectedOrder =
     orders.find((o) => o.id === selectedOrderId) ?? orders[0] ?? null;
+
+  // Keep inspected step synced with current active step when changing selected order
+  useEffect(() => {
+    if (!selectedOrder) {
+      setInspectedStepNumber(null);
+      setMobileExpandedStep(null);
+      return;
+    }
+    const activeNum = Math.min(
+      ORDER_TIMELINE_STEPS.length,
+      Math.max(1, selectedOrder.currentStepIndex + 1)
+    );
+    setInspectedStepNumber(activeNum);
+    setMobileExpandedStep(activeNum);
+  }, [selectedOrder?.id, selectedOrder?.currentStepIndex]);
+
+  const scrollToSection = (target: 'tracking' | 'details') => {
+    window.requestAnimationFrame(() => {
+      const ref =
+        target === 'tracking' ? trackingSectionRef : detailsSectionRef;
+      ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const handleSelectAndFocusOrder = (
+    orderId: string,
+    target: 'tracking' | 'details'
+  ) => {
+    setSelectedOrderId(orderId);
+    scrollToSection(target);
+  };
 
   const handleQuickAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -204,7 +280,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({
         }
       }
 
-      // Fallback local caso NocoDB ainda não esteja configurado (503)
       const existing = storageService.findCustomerByEmail(authEmail);
       if (existing) {
         storageService.setActiveCustomer(existing.id);
@@ -331,31 +406,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     if (updated) onCustomerChange(updated);
   };
 
-  // [INTEGRAÇÃO FUTURA ERP/WMS]: Quando o ERP/WMS estiver conectado, as atualizações
-  // das 13 etapas virão automaticamente do sistema interno (via `applyErpStatusUpdateToOrder`).
-  // Nesta etapa demonstrativa, avançamos o fluxo localmente e mantemos o NocoDB em melhor esforço.
-  const handleAdvanceDemoTracking = async (orderId: string) => {
-    const target = orders.find((o) => o.id === orderId);
-    if (!target || target.deliveryConfirmation?.confirmed) return;
-
-    const nextStep = Math.min(
-      ORDER_TIMELINE_STEPS.length - 1,
-      target.currentStepIndex + 1
-    );
-
-    if (nextStep <= 7) {
-      try {
-        await apiClient.advanceOrderStep(orderId, nextStep);
-      } catch {
-        // Mantém fluxo demonstrativo das etapas ERP/WMS sem alterar integrações existentes
-      }
-    }
-
-    storageService.advanceDemoOrderStep(orderId);
-    onOrdersChange();
-  };
-
-  // Registra o pedido como entregue e abre a tela de avaliação do pedido
   const handleConfirmDelivery = async (order: Order) => {
     const result = storageService.confirmOrderDelivery(order.id);
     setConfirmDeliveryOrder(null);
@@ -363,15 +413,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     if (!result.order) return;
 
     if (!result.alreadyConfirmed && result.order.deliveryConfirmation) {
-      setDeliveryConfirmSuccess({
-        orderId: result.order.id,
-        orderCode: result.order.code,
-        confirmedAt: result.order.deliveryConfirmation.confirmedAt,
-        message:
-          result.syncMessage ??
-          'Entrega confirmada com sucesso! Pedido registrado como entregue.',
-      });
-
       try {
         await apiClient.confirmDelivery(result.order.id, {
           customerId: customer?.id,
@@ -379,7 +420,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
           deliveryConfirmation: result.order.deliveryConfirmation,
         });
       } catch {
-        // Mantém confirmação persistida localmente se NocoDB não estiver configurado
+        // Mantém confirmação persistida localmente quando offline
       }
 
       if (!result.order.review) {
@@ -448,7 +489,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
           customerEmail: customer?.email,
         });
       } catch {
-        // Mantém avaliação vinculada localmente se NocoDB não estiver disponível
+        // Mantém avaliação vinculada localmente quando offline
       }
 
       setReviewThankYou({
@@ -505,49 +546,115 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     window.setTimeout(() => setTicketSuccess(false), 3000);
   };
 
+  const accountTabs: Array<{
+    id: AccountTab;
+    label: string;
+    Icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: 'orders', label: 'Meus pedidos', Icon: Package },
+    { id: 'profile', label: 'Meu perfil', Icon: User },
+    { id: 'addresses', label: 'Meus endereços', Icon: MapPin },
+    {
+      id: 'support',
+      label: 'Atendimento e reclamações',
+      Icon: MessageSquareWarning,
+    },
+  ];
+
+  const renderTimelineStepDetails = (
+    step: OrderTimelineEntry,
+    currentStepNumber: number,
+    isDeliveryConfirmed: boolean
+  ) => {
+    const isCurrent = !isDeliveryConfirmed && step.step === currentStepNumber;
+    const stateLabel = step.completed
+      ? 'Concluída'
+      : isCurrent
+        ? 'Etapa atual'
+        : 'Aguardando';
+
+    return (
+      <div className="rounded-xl bg-[#FAF8F4] border border-[#DBD6BE]/70 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="space-y-0.5">
+          <p className="font-semibold text-[#181A1F]">
+            <span className="font-mono text-[#536895] mr-1.5">
+              {String(step.step).padStart(2, '0')}.
+            </span>
+            {step.status}
+          </p>
+          {step.note && (
+            <p className="text-[#5A606B]">{step.note}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-3 text-[#5A606B]">
+          <span
+            className={`font-medium ${
+              step.completed || isCurrent ? 'text-[#536895]' : 'text-[#5A606B]'
+            }`}
+          >
+            {stateLabel}
+          </span>
+          {step.completed && step.timestamp && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">
+                {formatDateTimeBR(step.timestamp)}
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#181A1F]">
-      <header className="w-full max-w-6xl mx-auto px-6 py-5 flex items-center justify-between gap-6 border-b border-[#E5E2D8]">
-        <div className="flex items-center gap-4">
-          <button
-            type="button"
-            onClick={onBackHome}
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-[#5A606B] hover:text-[#181A1F]"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Início</span>
-          </button>
-          <span className="h-4 w-px bg-[#DBD6BE]" />
-          <BrandLogo size="sm" />
-        </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onStartPersonalize}
-            className="px-4 py-2 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
-          >
-            Nova ecobag
-          </button>
-          {customer && (
+      {/* Cabeçalho reorganizado */}
+      <header className="w-full border-b border-[#DBD6BE]/70 bg-white">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
+          <div className="flex items-center gap-3 sm:gap-5 min-w-0">
             <button
               type="button"
-              onClick={() => {
-                storageService.setActiveCustomer(null);
-                onCustomerChange(null);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
+              onClick={onBackHome}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-[#5A606B] hover:text-[#536895] transition-colors whitespace-nowrap shrink-0"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              Sair
+              <ArrowLeft className="w-4 h-4" />
+              <span>Início</span>
             </button>
-          )}
+            <span className="h-4 w-px bg-[#DBD6BE] shrink-0" aria-hidden="true" />
+            <div className="shrink-0">
+              <BrandLogo size="sm" />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={onStartPersonalize}
+              className="px-4 py-2 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors whitespace-nowrap shrink-0"
+            >
+              Nova ecobag
+            </button>
+            {customer && (
+              <button
+                type="button"
+                onClick={() => {
+                  storageService.setActiveCustomer(null);
+                  onCustomerChange(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#DBD6BE] bg-white text-xs sm:text-sm font-medium text-[#5A606B] hover:text-[#181A1F] hover:border-[#536895]/50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sair</span>
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-8 sm:py-10">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
         {!customer ? (
-          <div className="max-w-md mx-auto rounded-2xl bg-white border border-[#E5E2D8] p-6 sm:p-8 space-y-5">
+          <div className="max-w-md mx-auto rounded-xl bg-white border border-[#DBD6BE] p-6 sm:p-8 space-y-5">
             <div className="space-y-1">
               <h1
                 className="text-2xl font-semibold text-[#181A1F]"
@@ -556,8 +663,8 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 Área do cliente
               </h1>
               <p className="text-sm text-[#5A606B]">
-                Entre com seu e-mail ou crie um cadastro para acompanhar pedidos
-                e endereços.
+                Entre com seu e-mail ou crie um cadastro para acompanhar seus
+                pedidos e endereços.
               </p>
             </div>
 
@@ -572,7 +679,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   value={authEmail}
                   onChange={(e) => setAuthEmail(e.target.value)}
                   placeholder="cliente@exemplo.com"
-                  className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                  className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                 />
               </div>
               <div>
@@ -584,7 +691,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   value={authName}
                   onChange={(e) => setAuthName(e.target.value)}
                   placeholder="Maria Silva"
-                  className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                  className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                 />
               </div>
               <div>
@@ -596,7 +703,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   value={authPhone}
                   onChange={(e) => setAuthPhone(e.target.value)}
                   placeholder="(11) 99999-9999"
-                  className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                  className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                 />
               </div>
 
@@ -607,17 +714,17 @@ export const AccountPage: React.FC<AccountPageProps> = ({
               <button
                 type="submit"
                 disabled={authBusy}
-                className="w-full py-3 rounded-xl bg-[#536895] text-white text-sm font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-60"
+                className="w-full py-2.5 rounded-lg bg-[#536895] text-white text-sm font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-60"
               >
                 {authBusy ? 'Acessando...' : 'Acessar área do cliente'}
               </button>
             </form>
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            {/* Menu lateral da Área do Cliente */}
-            <aside className="lg:col-span-3 rounded-2xl bg-white border border-[#E5E2D8] p-4 space-y-2">
-              <div className="px-3 py-2 border-b border-[#F2EFE4]">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+            {/* Menu de navegação da conta (compacto e responsivo) */}
+            <aside className="lg:col-span-3 space-y-3">
+              <div className="px-1">
                 <p className="text-sm font-semibold text-[#181A1F] truncate">
                   {customer.name}
                 </p>
@@ -626,54 +733,51 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 </p>
               </div>
 
-              {(
-                [
-                  { id: 'orders', label: 'Meus pedidos', Icon: Package },
-                  { id: 'profile', label: 'Meu perfil', Icon: User },
-                  { id: 'addresses', label: 'Meus endereços', Icon: MapPin },
-                  {
-                    id: 'support',
-                    label: 'Atendimento e reclamações',
-                    Icon: MessageSquareWarning,
-                  },
-                ] as const
-              ).map(({ id, label, Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-colors text-left ${
-                    tab === id
-                      ? 'bg-[#536895] text-white'
-                      : 'text-[#181A1F] hover:bg-[#FAF9F5]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{label}</span>
-                </button>
-              ))}
+              <nav
+                aria-label="Navegação da conta"
+                className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0 border-b lg:border-b-0 border-[#DBD6BE]/60"
+              >
+                {accountTabs.map(({ id, label, Icon }) => {
+                  const isActive = tab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setTab(id)}
+                      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0 text-left ${
+                        isActive
+                          ? 'bg-[#536895]/10 text-[#536895] font-semibold'
+                          : 'text-[#5A606B] hover:text-[#181A1F] hover:bg-[#FAF8F4] font-medium'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-4 h-4 shrink-0 ${
+                          isActive ? 'text-[#536895]' : 'text-[#5A606B]'
+                        }`}
+                      />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
             </aside>
 
             {/* Conteúdo Principal */}
             <div className="lg:col-span-9 space-y-6">
               {tab === 'profile' && (
-                <section className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-5">
-                  <h2 className="text-xl font-semibold text-[#181A1F]">
-                    Meu perfil
-                  </h2>
-
-                  <div className="rounded-xl bg-[#F2EFE4] p-4 flex items-start gap-3">
-                    <Gift className="w-5 h-5 text-[#536895] shrink-0 mt-0.5" />
-                    <div className="text-xs">
-                      <p className="font-semibold text-[#181A1F]">
-                        Promoção de primeira compra (5% de desconto)
-                      </p>
-                      <p className="mt-0.5 text-[#5A606B]">
-                        {customer.hasUsedFirstPurchasePromo || orders.length > 0
-                          ? 'Benefício já utilizado em sua primeira compra confirmada.'
-                          : 'Benefício disponível! Será aplicado automaticamente na finalização do seu primeiro pedido.'}
-                      </p>
-                    </div>
+                <section className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h1
+                      className="text-xl font-semibold text-[#181A1F]"
+                      style={{ fontFamily: 'var(--font-display)' }}
+                    >
+                      Meu perfil
+                    </h1>
+                    <span className="text-xs text-[#5A606B]">
+                      {customer.hasUsedFirstPurchasePromo || orders.length > 0
+                        ? 'Desconto de 1ª compra (5%) já utilizado'
+                        : '5% de desconto disponível na 1ª compra'}
+                    </span>
                   </div>
 
                   <form
@@ -688,7 +792,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         type="text"
                         value={editName}
                         onChange={(e) => setEditName(e.target.value)}
-                        className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm"
+                        className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                       />
                     </div>
                     <div>
@@ -699,7 +803,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         type="tel"
                         value={editPhone}
                         onChange={(e) => setEditPhone(e.target.value)}
-                        className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm"
+                        className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -710,13 +814,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         type="email"
                         disabled
                         value={customer.email}
-                        className="w-full rounded-xl border border-[#E5E2D8] bg-[#F2EFE4]/60 px-3.5 py-2.5 text-sm text-[#5A606B]"
+                        className="w-full rounded-lg border border-[#DBD6BE]/70 bg-[#FAF8F4] px-3.5 py-2.5 text-sm text-[#5A606B]"
                       />
                     </div>
                     <div className="sm:col-span-2 flex items-center gap-3">
                       <button
                         type="submit"
-                        className="px-5 py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D]"
+                        className="px-5 py-2.5 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors"
                       >
                         Salvar alterações
                       </button>
@@ -732,20 +836,23 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
               {tab === 'addresses' && (
                 <section className="space-y-6">
-                  <div className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-4">
-                    <h2 className="text-xl font-semibold text-[#181A1F]">
+                  <div className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-4">
+                    <h1
+                      className="text-xl font-semibold text-[#181A1F]"
+                      style={{ fontFamily: 'var(--font-display)' }}
+                    >
                       Meus endereços
-                    </h2>
+                    </h1>
                     {customer.addresses.length === 0 ? (
                       <p className="text-sm text-[#5A606B]">
                         Nenhum endereço salvo ainda.
                       </p>
                     ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                         {customer.addresses.map((addr) => (
                           <div
                             key={addr.id}
-                            className="rounded-xl border border-[#E5E2D8] bg-[#FAF9F5] p-4 flex justify-between gap-3"
+                            className="rounded-lg border border-[#DBD6BE]/70 bg-[#FAF8F4] p-4 flex justify-between gap-3"
                           >
                             <div className="text-xs space-y-1">
                               <p className="font-semibold text-[#181A1F]">
@@ -766,7 +873,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                             <button
                               type="button"
                               onClick={() => handleDeleteAddress(addr.id)}
-                              className="p-1.5 h-fit rounded-lg text-red-600 hover:bg-red-50"
+                              className="p-1.5 h-fit rounded-lg text-[#5A606B] hover:text-red-700 hover:bg-white transition-colors"
                               aria-label="Excluir endereço"
                             >
                               <Trash2 className="w-4 h-4" />
@@ -779,19 +886,19 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
                   <form
                     onSubmit={handleAddAddress}
-                    className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-4"
+                    className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-4"
                   >
-                    <h3 className="text-base font-semibold text-[#181A1F] flex items-center gap-2">
+                    <h2 className="text-base font-semibold text-[#181A1F] flex items-center gap-2">
                       <Plus className="w-4 h-4 text-[#536895]" />
                       Adicionar novo endereço
-                    </h3>
+                    </h2>
                     <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
                       <input
                         type="text"
                         value={newLabel}
                         onChange={(e) => setNewLabel(e.target.value)}
                         placeholder="Apelido (Casa, Trabalho)"
-                        className="sm:col-span-2 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
@@ -799,7 +906,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         value={newCep}
                         onChange={(e) => setNewCep(e.target.value)}
                         placeholder="CEP *"
-                        className="sm:col-span-2 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs font-mono"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
@@ -808,7 +915,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         maxLength={2}
                         onChange={(e) => setNewState(e.target.value)}
                         placeholder="UF *"
-                        className="sm:col-span-2 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs uppercase"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs uppercase focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
@@ -816,7 +923,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         value={newStreet}
                         onChange={(e) => setNewStreet(e.target.value)}
                         placeholder="Rua / Avenida *"
-                        className="sm:col-span-4 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs"
+                        className="sm:col-span-4 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
@@ -824,7 +931,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         value={newNumber}
                         onChange={(e) => setNewNumber(e.target.value)}
                         placeholder="Número *"
-                        className="sm:col-span-2 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
@@ -832,7 +939,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         value={newNeighborhood}
                         onChange={(e) => setNewNeighborhood(e.target.value)}
                         placeholder="Bairro *"
-                        className="sm:col-span-3 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs"
+                        className="sm:col-span-3 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
@@ -840,12 +947,12 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         value={newCity}
                         onChange={(e) => setNewCity(e.target.value)}
                         placeholder="Cidade *"
-                        className="sm:col-span-3 rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2 text-xs"
+                        className="sm:col-span-3 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                     </div>
                     <button
                       type="submit"
-                      className="px-5 py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D]"
+                      className="px-5 py-2.5 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors"
                     >
                       Salvar endereço
                     </button>
@@ -856,81 +963,158 @@ export const AccountPage: React.FC<AccountPageProps> = ({
               {tab === 'orders' && (
                 <section className="space-y-6">
                   {orders.length === 0 ? (
-                    <div className="rounded-2xl bg-white border border-[#E5E2D8] p-10 text-center space-y-3">
+                    <div className="rounded-xl bg-white border border-[#DBD6BE]/80 p-10 text-center space-y-3">
                       <ShoppingBag className="w-8 h-8 text-[#536895] mx-auto" />
-                      <h2 className="text-lg font-semibold text-[#181A1F]">
+                      <h1 className="text-lg font-semibold text-[#181A1F]">
                         Você ainda não possui pedidos
-                      </h2>
-                      <p className="text-sm text-[#5A606B]">
+                      </h1>
+                      <p className="text-sm text-[#5A606B] max-w-md mx-auto">
                         Crie sua primeira ecobag no estúdio 3D para aproveitar
                         5% de desconto na primeira compra.
                       </p>
                       <button
                         type="button"
                         onClick={onStartPersonalize}
-                        className="px-5 py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold"
+                        className="px-5 py-2.5 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors"
                       >
                         Personalizar agora
                       </button>
                     </div>
                   ) : (
                     <>
-                      {/* Lista de pedidos */}
-                      <div className="rounded-2xl bg-white border border-[#E5E2D8] p-5 space-y-3">
-                        <h2 className="text-lg font-semibold text-[#181A1F]">
-                          Meus pedidos ({orders.length})
-                        </h2>
-                        <div className="space-y-2.5">
+                      {/* 1. Lista limpa de pedidos */}
+                      <div className="space-y-3">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <h1
+                            className="text-xl font-semibold text-[#181A1F]"
+                            style={{ fontFamily: 'var(--font-display)' }}
+                          >
+                            Meus pedidos
+                          </h1>
+                          <span className="text-xs text-[#5A606B] tabular-nums">
+                            {orders.length}{' '}
+                            {orders.length === 1 ? 'pedido' : 'pedidos'}
+                          </span>
+                        </div>
+
+                        <div className="rounded-xl bg-white border border-[#DBD6BE]/80 divide-y divide-[#DBD6BE]/50 overflow-hidden">
                           {orders.map((ord) => {
                             const active = selectedOrder?.id === ord.id;
                             const ordStatus = getOrderCurrentStatus(ord);
+                            const previewUrl = getItemPreviewUrl(ord, 0);
+                            const sizeSummary = summarizeOrderSizes(ord);
+                            const totalQty = getOrderTotalQuantity(ord);
+
                             return (
-                              <button
+                              <div
                                 key={ord.id}
-                                type="button"
-                                onClick={() => setSelectedOrderId(ord.id)}
-                                className={`w-full text-left p-4 rounded-xl border transition-colors flex flex-wrap items-center justify-between gap-3 ${
-                                  active
-                                    ? 'border-[#536895] bg-[#536895]/6'
-                                    : 'border-[#E5E2D8] bg-[#FAF9F5] hover:border-[#DBD6BE]'
+                                className={`p-4 sm:p-5 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                                  active ? 'bg-[#FAF8F4]' : 'bg-white'
                                 }`}
                               >
-                                <div>
-                                  <p className="text-sm font-semibold text-[#181A1F] font-mono">
-                                    Pedido {ord.code}
-                                  </p>
-                                  <p className="text-xs text-[#5A606B]">
-                                    {new Date(ord.createdAt).toLocaleDateString(
-                                      'pt-BR'
-                                    )}{' '}
-                                    · {ord.items.length}{' '}
-                                    {ord.items.length === 1 ? 'item' : 'itens'} ·{' '}
-                                    <span
-                                      className={
-                                        ord.deliveryConfirmation?.confirmed
-                                          ? 'font-semibold text-[#1F5E3B]'
-                                          : 'font-medium text-[#181A1F]'
-                                      }
-                                    >
-                                      {ordStatus}
-                                    </span>
-                                    {ord.review && (
-                                      <span className="ml-2 inline-flex items-center gap-1 text-[#C8984C] font-semibold">
-                                        · ★ {ord.review.rating}/5
-                                      </span>
+                                <div className="flex items-center gap-4 min-w-0">
+                                  <div className="w-16 h-16 sm:w-18 sm:h-18 rounded-lg bg-[#FAF8F4] border border-[#DBD6BE]/70 flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+                                    {previewUrl ? (
+                                      <img
+                                        src={previewUrl}
+                                        alt={`Ecobag do pedido ${ord.code}`}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-contain"
+                                      />
+                                    ) : (
+                                      <ShoppingBag className="w-6 h-6 text-[#536895]" />
                                     )}
-                                  </p>
+                                  </div>
+
+                                  <div className="min-w-0 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-sm">
+                                      <span className="font-semibold font-mono text-[#181A1F]">
+                                        Pedido {ord.code}
+                                      </span>
+                                      <span
+                                        className="text-[#DBD6BE]"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="text-xs text-[#5A606B]">
+                                        {formatDateBR(ord.createdAt)}
+                                      </span>
+                                      <span
+                                        className="text-[#DBD6BE]"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="text-xs font-semibold text-[#536895]">
+                                        {ordStatus}
+                                      </span>
+                                    </div>
+
+                                    <p className="text-xs text-[#5A606B] truncate">
+                                      Tamanho: {sizeSummary}
+                                      <span className="mx-1.5" aria-hidden="true">
+                                        ·
+                                      </span>
+                                      Quantidade:{' '}
+                                      <span className="tabular-nums">
+                                        {totalQty}{' '}
+                                        {totalQty === 1 ? 'unidade' : 'unidades'}
+                                      </span>
+                                      {ord.review && (
+                                        <>
+                                          <span
+                                            className="mx-1.5"
+                                            aria-hidden="true"
+                                          >
+                                            ·
+                                          </span>
+                                          <span className="text-[#536895] font-medium">
+                                            Avaliado ({ord.review.rating}/5)
+                                          </span>
+                                        </>
+                                      )}
+                                    </p>
+
+                                    <p className="text-sm font-semibold font-mono tabular-nums text-[#181A1F]">
+                                      {formatBRL(ord.pricing.total)}
+                                    </p>
+                                  </div>
                                 </div>
-                                <span className="text-sm font-semibold font-mono tabular-nums text-[#181A1F]">
-                                  {formatBRL(ord.pricing.total)}
-                                </span>
-                              </button>
+
+                                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSelectAndFocusOrder(
+                                        ord.id,
+                                        'tracking'
+                                      )
+                                    }
+                                    className="px-3.5 py-2 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors whitespace-nowrap"
+                                  >
+                                    Acompanhar pedido
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSelectAndFocusOrder(
+                                        ord.id,
+                                        'details'
+                                      )
+                                    }
+                                    className="px-3.5 py-2 rounded-lg border border-[#DBD6BE] bg-white text-xs font-medium text-[#181A1F] hover:border-[#536895] hover:text-[#536895] transition-colors whitespace-nowrap"
+                                  >
+                                    Visualizar detalhes
+                                  </button>
+                                </div>
+                              </div>
                             );
                           })}
                         </div>
                       </div>
 
-                      {/* Detalhes do pedido selecionado + Etapas ERP/WMS + Confirmação de entrega */}
+                      {/* 2. Painel do pedido selecionado */}
                       {selectedOrder && (() => {
                         const currentStatus =
                           getOrderCurrentStatus(selectedOrder);
@@ -939,100 +1123,74 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         );
                         const canConfirmReceipt =
                           canCustomerConfirmDelivery(selectedOrder);
-                        const canAdvanceDemo =
-                          !isDeliveryConfirmed &&
-                          selectedOrder.currentStepIndex <
-                            ORDER_TIMELINE_STEPS.length - 1;
-                        const completedHistory = [
-                          ...selectedOrder.timeline.filter((s) => s.completed),
-                        ].reverse();
+                        const completedCount = selectedOrder.timeline.filter(
+                          (s) => s.completed
+                        ).length;
+                        const currentStepNumber = Math.min(
+                          ORDER_TIMELINE_STEPS.length,
+                          Math.max(1, selectedOrder.currentStepIndex + 1)
+                        );
+                        const progressPercent = Math.round(
+                          (completedCount / ORDER_TIMELINE_STEPS.length) * 100
+                        );
+                        const inspectedStep =
+                          selectedOrder.timeline.find(
+                            (s) => s.step === inspectedStepNumber
+                          ) ??
+                          selectedOrder.timeline[
+                            Math.max(0, currentStepNumber - 1)
+                          ];
+
+                        const desktopRow1 = selectedOrder.timeline.slice(0, 7);
+                        const desktopRow2 = selectedOrder.timeline.slice(7, 13);
 
                         return (
-                          <div className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-6">
-                            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5E2D8] pb-4">
+                          <div className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-8">
+                            {/* Cabeçalho do pedido selecionado */}
+                            <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#DBD6BE]/60">
                               <div className="space-y-1">
-                                <h3 className="text-lg font-semibold text-[#181A1F]">
-                                  Detalhes do pedido{' '}
-                                  <span className="font-mono">
-                                    {selectedOrder.code}
+                                <div className="flex flex-wrap items-center gap-2.5 text-xs text-[#5A606B]">
+                                  <span className="text-base sm:text-lg font-semibold font-mono text-[#181A1F]">
+                                    Pedido {selectedOrder.code}
                                   </span>
-                                </h3>
-                                <p className="text-xs text-[#5A606B]">
-                                  {selectedOrder.payment.label} ·{' '}
-                                  {selectedOrder.payment.status}
-                                </p>
-                                <p className="text-xs text-[#2D3139] pt-0.5">
-                                  Status atual:{' '}
-                                  <strong
-                                    className={
-                                      isDeliveryConfirmed
-                                        ? 'text-[#1F5E3B]'
-                                        : 'text-[#536895]'
-                                    }
-                                  >
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Compra em{' '}
+                                    {formatDateBR(selectedOrder.createdAt)}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-semibold text-[#536895]">
                                     {currentStatus}
-                                  </strong>
-                                </p>
+                                  </span>
+                                </div>
+                                {isDeliveryConfirmed &&
+                                  selectedOrder.deliveryConfirmation
+                                    ?.confirmedAt && (
+                                    <p className="text-xs text-[#5A606B]">
+                                      Entrega confirmada em{' '}
+                                      <span className="font-mono text-[#181A1F]">
+                                        {formatDateTimeBR(
+                                          selectedOrder.deliveryConfirmation
+                                            .confirmedAt
+                                        )}
+                                      </span>
+                                    </p>
+                                  )}
                               </div>
 
                               <div className="flex flex-wrap items-center gap-2.5">
-                                {canAdvanceDemo && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleAdvanceDemoTracking(
-                                        selectedOrder.id
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#536895] text-xs font-semibold text-[#536895] hover:bg-[#536895]/8 transition-colors"
-                                  >
-                                    <Truck className="w-3.5 h-3.5" />
-                                    Simular próxima etapa (Demo)
-                                  </button>
-                                )}
-
                                 {canConfirmReceipt && (
                                   <button
                                     type="button"
                                     onClick={() =>
                                       setConfirmDeliveryOrder(selectedOrder)
                                     }
-                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1F5E3B] text-white text-xs font-semibold hover:bg-[#184B2E] transition-colors"
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors whitespace-nowrap"
                                   >
                                     <PackageCheck className="w-4 h-4" />
-                                    Confirmar entrega
+                                    <span>Confirmar entrega</span>
                                   </button>
                                 )}
-                              </div>
-                            </div>
-
-                            {/* Mensagem de sucesso / registro da confirmação de entrega */}
-                            {(deliveryConfirmSuccess?.orderId ===
-                              selectedOrder.id ||
-                              selectedOrder.deliveryConfirmation?.confirmed) && (
-                              <div
-                                role="status"
-                                className="rounded-xl border border-[#1F5E3B]/30 bg-[#1F5E3B]/8 p-4 flex flex-wrap items-center justify-between gap-3"
-                              >
-                                <div className="flex items-start gap-3">
-                                  <CheckCircle2 className="w-5 h-5 text-[#1F5E3B] shrink-0 mt-0.5" />
-                                  <div className="space-y-1 text-xs">
-                                    <p className="font-semibold text-[#184B2E]">
-                                      Pedido entregue com sucesso!
-                                    </p>
-                                    <p className="text-[#2D3139]">
-                                      Entrega confirmada em{' '}
-                                      <strong className="font-mono">
-                                        {formatDateTimeBR(
-                                          selectedOrder.deliveryConfirmation
-                                            ?.confirmedAt ??
-                                            deliveryConfirmSuccess?.confirmedAt
-                                        )}
-                                      </strong>
-                                      .
-                                    </p>
-                                  </div>
-                                </div>
 
                                 {isDeliveryConfirmed && !selectedOrder.review && (
                                   <button
@@ -1040,23 +1198,272 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                     onClick={() =>
                                       openOrderReview(selectedOrder)
                                     }
-                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors whitespace-nowrap"
                                   >
-                                    <Star className="w-3.5 h-3.5 fill-current" />
-                                    Avaliar pedido
+                                    <Star className="w-4 h-4" />
+                                    <span>Avaliar pedido</span>
                                   </button>
                                 )}
                               </div>
-                            )}
+                            </div>
+
+                            {/* Acompanhamento das 13 etapas em linha do tempo conectada */}
+                            <div
+                              ref={trackingSectionRef}
+                              id="acompanhamento-pedido"
+                              className="space-y-5 scroll-mt-6"
+                            >
+                              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                <h2 className="text-base font-semibold text-[#181A1F]">
+                                  Acompanhamento do pedido
+                                </h2>
+                                <span className="text-xs text-[#5A606B] tabular-nums">
+                                  Etapa {completedCount} de{' '}
+                                  {ORDER_TIMELINE_STEPS.length} ·{' '}
+                                  {currentStatus}
+                                </span>
+                              </div>
+
+                              {/* Barra geral de progresso */}
+                              <div
+                                className="w-full h-1.5 rounded-full bg-[#FAF8F4] overflow-hidden border border-[#DBD6BE]/40"
+                                role="progressbar"
+                                aria-valuenow={progressPercent}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-label="Progresso do pedido"
+                              >
+                                <div
+                                  className="h-full bg-[#536895] transition-all duration-300 rounded-full"
+                                  style={{ width: `${progressPercent}%` }}
+                                />
+                              </div>
+
+                              {/* Desktop / Tablet: Linha do tempo horizontal conectada em 2 faixas */}
+                              <div className="hidden md:block space-y-6 pt-1">
+                                {[desktopRow1, desktopRow2].map(
+                                  (rowSteps, rowIdx) => (
+                                    <div key={rowIdx} className="relative">
+                                      <div
+                                        className="grid gap-2"
+                                        style={{
+                                          gridTemplateColumns: `repeat(${rowSteps.length}, minmax(0, 1fr))`,
+                                        }}
+                                      >
+                                        {rowSteps.map((step, idx) => {
+                                          const isCurrent =
+                                            !isDeliveryConfirmed &&
+                                            step.step === currentStepNumber;
+                                          const isInspected =
+                                            inspectedStep?.step === step.step;
+                                          const hasNext =
+                                            idx < rowSteps.length - 1;
+                                          const nextStepCompleted =
+                                            hasNext &&
+                                            rowSteps[idx + 1]?.completed;
+
+                                          return (
+                                            <div
+                                              key={step.step}
+                                              className="relative flex flex-col items-center text-center"
+                                            >
+                                              {/* Linha conectora horizontal */}
+                                              {hasNext && (
+                                                <div
+                                                  aria-hidden="true"
+                                                  className={`absolute top-4 left-1/2 w-full h-0.5 ${
+                                                    step.completed &&
+                                                    nextStepCompleted
+                                                      ? 'bg-[#536895]'
+                                                      : 'bg-[#DBD6BE]'
+                                                  }`}
+                                                />
+                                              )}
+
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setInspectedStepNumber(
+                                                    step.step
+                                                  )
+                                                }
+                                                className="relative z-10 flex flex-col items-center gap-2 group focus:outline-none"
+                                              >
+                                                <span
+                                                  className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-mono font-semibold transition-all ${
+                                                    isCurrent
+                                                      ? 'bg-[#536895] text-white ring-4 ring-[#536895]/20'
+                                                      : step.completed
+                                                        ? 'bg-[#536895] text-white'
+                                                        : 'bg-white border border-[#DBD6BE] text-[#5A606B] group-hover:border-[#536895]'
+                                                  } ${
+                                                    isInspected
+                                                      ? 'outline outline-2 outline-offset-2 outline-[#536895]/40'
+                                                      : ''
+                                                  }`}
+                                                >
+                                                  {step.completed && !isCurrent ? (
+                                                    <Check className="w-4 h-4" />
+                                                  ) : (
+                                                    String(step.step).padStart(
+                                                      2,
+                                                      '0'
+                                                    )
+                                                  )}
+                                                </span>
+
+                                                <span
+                                                  className={`text-[11px] leading-tight max-w-[110px] ${
+                                                    isCurrent || step.completed
+                                                      ? 'font-semibold text-[#181A1F]'
+                                                      : 'font-normal text-[#5A606B]'
+                                                  }`}
+                                                >
+                                                  {step.status}
+                                                </span>
+
+                                                {step.completed &&
+                                                  step.timestamp && (
+                                                    <span className="text-[10px] font-mono text-[#5A606B]">
+                                                      {formatDateBR(
+                                                        step.timestamp
+                                                      )}
+                                                    </span>
+                                                  )}
+                                              </button>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )
+                                )}
+
+                                {/* Detalhe da etapa selecionada */}
+                                {inspectedStep &&
+                                  renderTimelineStepDetails(
+                                    inspectedStep,
+                                    currentStepNumber,
+                                    isDeliveryConfirmed
+                                  )}
+                              </div>
+
+                              {/* Celular: Linha do tempo vertical conectada */}
+                              <div className="md:hidden space-y-0">
+                                {selectedOrder.timeline.map((step, idx) => {
+                                  const isLast =
+                                    idx === selectedOrder.timeline.length - 1;
+                                  const isCurrent =
+                                    !isDeliveryConfirmed &&
+                                    step.step === currentStepNumber;
+                                  const isOpen =
+                                    mobileExpandedStep === step.step;
+
+                                  return (
+                                    <div
+                                      key={step.step}
+                                      className="relative flex gap-3.5 pb-4 last:pb-0"
+                                    >
+                                      {!isLast && (
+                                        <span
+                                          aria-hidden="true"
+                                          className={`absolute left-3.5 top-7 bottom-0 w-0.5 -translate-x-1/2 ${
+                                            step.completed &&
+                                            selectedOrder.timeline[idx + 1]
+                                              ?.completed
+                                              ? 'bg-[#536895]'
+                                              : 'bg-[#DBD6BE]'
+                                          }`}
+                                        />
+                                      )}
+
+                                      <span
+                                        className={`relative z-10 w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 ${
+                                          isCurrent
+                                            ? 'bg-[#536895] text-white ring-4 ring-[#536895]/20'
+                                            : step.completed
+                                              ? 'bg-[#536895] text-white'
+                                              : 'bg-white border border-[#DBD6BE] text-[#5A606B]'
+                                        }`}
+                                      >
+                                        {step.completed && !isCurrent ? (
+                                          <Check className="w-3.5 h-3.5" />
+                                        ) : (
+                                          String(step.step).padStart(2, '0')
+                                        )}
+                                      </span>
+
+                                      <div className="flex-1 min-w-0 pt-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMobileExpandedStep(
+                                              isOpen ? null : step.step
+                                            )
+                                          }
+                                          className="w-full flex items-center justify-between gap-2 text-left"
+                                        >
+                                          <div className="min-w-0">
+                                            <p
+                                              className={`text-xs sm:text-sm ${
+                                                isCurrent
+                                                  ? 'font-semibold text-[#536895]'
+                                                  : step.completed
+                                                    ? 'font-semibold text-[#181A1F]'
+                                                    : 'font-normal text-[#5A606B]'
+                                              }`}
+                                            >
+                                              {step.status}
+                                            </p>
+                                            {step.completed && step.timestamp && (
+                                              <p className="text-[11px] font-mono text-[#5A606B]">
+                                                {formatDateTimeBR(
+                                                  step.timestamp
+                                                )}
+                                              </p>
+                                            )}
+                                          </div>
+                                          {isOpen ? (
+                                            <ChevronUp className="w-4 h-4 text-[#5A606B] shrink-0" />
+                                          ) : (
+                                            <ChevronDown className="w-4 h-4 text-[#5A606B] shrink-0" />
+                                          )}
+                                        </button>
+
+                                        {isOpen && (
+                                          <div className="mt-2 rounded-lg bg-[#FAF8F4] border border-[#DBD6BE]/60 px-3 py-2 text-xs text-[#5A606B]">
+                                            <p>
+                                              Status:{' '}
+                                              <strong className="text-[#181A1F]">
+                                                {step.completed
+                                                  ? 'Concluída'
+                                                  : isCurrent
+                                                    ? 'Etapa atual'
+                                                    : 'Aguardando'}
+                                              </strong>
+                                            </p>
+                                            {step.note && (
+                                              <p className="mt-0.5">
+                                                {step.note}
+                                              </p>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
 
                             {/* Avaliação do pedido (exclusiva após confirmação de entrega) */}
                             {isDeliveryConfirmed && (
-                              <div className="rounded-xl border border-[#E5E2D8] bg-[#FAF9F5] p-5 space-y-3">
+                              <div className="rounded-xl bg-[#FAF8F4] border border-[#DBD6BE]/80 p-5 space-y-3">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <h4 className="text-sm font-semibold text-[#181A1F] flex items-center gap-2">
-                                    <Star className="w-4 h-4 text-[#C8984C] fill-[#C8984C]" />
+                                  <h3 className="text-sm font-semibold text-[#181A1F] flex items-center gap-2">
+                                    <Star className="w-4 h-4 text-[#536895] fill-[#536895]" />
                                     Avaliação do pedido {selectedOrder.code}
-                                  </h4>
+                                  </h3>
                                   {selectedOrder.review && (
                                     <span className="text-[11px] font-mono text-[#5A606B]">
                                       Enviada em{' '}
@@ -1079,7 +1486,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                           className={`w-5 h-5 ${
                                             starValue <=
                                             selectedOrder.review!.rating
-                                              ? 'text-[#C8984C] fill-[#C8984C]'
+                                              ? 'text-[#536895] fill-[#536895]'
                                               : 'text-[#DBD6BE]'
                                           }`}
                                         />
@@ -1091,13 +1498,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                     </div>
 
                                     {selectedOrder.review.comment && (
-                                      <p className="text-xs text-[#2D3139] bg-white rounded-lg border border-[#E5E2D8] p-3">
+                                      <p className="text-xs text-[#2D3139] bg-white rounded-lg border border-[#DBD6BE]/70 p-3">
                                         &ldquo;{selectedOrder.review.comment}
                                         &rdquo;
                                       </p>
                                     )}
 
-                                    <p className="text-xs font-medium text-[#1F5E3B]">
+                                    <p className="text-xs font-medium text-[#536895]">
                                       Obrigada por avaliar sua experiência com a
                                       Inside Ecobag!
                                     </p>
@@ -1143,8 +1550,8 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                             <Star
                                               className={`w-7 h-7 transition-colors ${
                                                 active
-                                                  ? 'text-[#C8984C] fill-[#C8984C]'
-                                                  : 'text-[#DBD6BE] hover:text-[#C8984C]'
+                                                  ? 'text-[#536895] fill-[#536895]'
+                                                  : 'text-[#DBD6BE] hover:text-[#536895]'
                                               }`}
                                             />
                                           </button>
@@ -1168,7 +1575,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                           setReviewComment(e.target.value)
                                         }
                                         placeholder="Conte como foi sua experiência com a Inside Ecobag..."
-                                        className="w-full rounded-xl border border-[#DBD6BE] bg-white px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
+                                        className="w-full rounded-lg border border-[#DBD6BE] bg-white px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                                       />
                                     </div>
 
@@ -1183,7 +1590,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                       disabled={
                                         reviewSubmitting || reviewStars < 1
                                       }
-                                      className="px-4 py-2 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-50"
+                                      className="px-4 py-2 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-50"
                                     >
                                       {reviewSubmitting
                                         ? 'Enviando avaliação...'
@@ -1194,201 +1601,172 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                               </div>
                             )}
 
-                            {/* Acompanhamento das 13 etapas reais preparadas para ERP/WMS + confirmação */}
-                            <div className="space-y-3">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <h4 className="text-sm font-semibold text-[#181A1F]">
-                                  Acompanhamento da entrega
-                                </h4>
-                                <span className="text-[11px] font-medium text-[#5A606B]">
-                                  Etapas preparadas para ERP/WMS (Demo)
-                                </span>
-                              </div>
+                            {/* Detalhes do pedido: Produtos personalizados e Resumo financeiro */}
+                            <div
+                              ref={detailsSectionRef}
+                              id="detalhes-pedido"
+                              className="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-6 border-t border-[#DBD6BE]/60 scroll-mt-6"
+                            >
+                              {/* Produtos personalizados */}
+                              <div className="lg:col-span-7 space-y-3">
+                                <h2 className="text-base font-semibold text-[#181A1F]">
+                                  Produtos personalizados
+                                </h2>
 
-                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                                {selectedOrder.timeline.map((step) => {
-                                  const isCustomerStep =
-                                    step.source === 'customer_confirmation';
-                                  return (
-                                    <div
-                                      key={step.step}
-                                      className={`p-3 rounded-xl border text-xs ${
-                                        isCustomerStep
-                                          ? 'border-[#1F5E3B]/45 bg-[#1F5E3B]/8 text-[#181A1F]'
-                                          : step.completed
-                                            ? 'border-[#536895]/40 bg-[#536895]/6 text-[#181A1F]'
-                                            : 'border-[#E5E2D8] bg-[#FAF9F5] text-[#5A606B]'
-                                      }`}
-                                    >
-                                      <div className="flex items-center justify-between mb-1">
-                                        <span
-                                          className={`font-mono font-semibold ${
-                                            isCustomerStep
-                                              ? 'text-[#1F5E3B]'
-                                              : 'text-[#536895]'
-                                          }`}
-                                        >
-                                          {String(step.step).padStart(2, '0')}
-                                        </span>
-                                        {step.completed && (
-                                          <CheckCircle2
-                                            className={`w-3.5 h-3.5 ${
-                                              isCustomerStep
-                                                ? 'text-[#1F5E3B]'
-                                                : 'text-[#536895]'
-                                            }`}
-                                          />
-                                        )}
-                                      </div>
-                                      <p className="font-semibold leading-snug">
-                                        {step.status}
-                                      </p>
-                                      {step.completed && step.timestamp && (
-                                        <p className="mt-1 text-[11px] text-[#5A606B] font-mono">
-                                          {formatDateTimeBR(step.timestamp)}
-                                        </p>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
+                                <div className="rounded-xl bg-[#FAF8F4] border border-[#DBD6BE]/70 divide-y divide-[#DBD6BE]/50">
+                                  {selectedOrder.items.map((item, idx) => {
+                                    const sizeSpec =
+                                      BAG_SIZES[item.configuration.size];
+                                    const itemPreview = getItemPreviewUrl(
+                                      selectedOrder,
+                                      idx
+                                    );
+                                    const itemTotal =
+                                      item.unitPrice * item.quantity;
 
-                            {/* Histórico detalhado do pedido */}
-                            <div className="space-y-3 pt-2 border-t border-[#E5E2D8]">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <h4 className="text-sm font-semibold text-[#181A1F] flex items-center gap-1.5">
-                                  <Clock className="w-4 h-4 text-[#536895]" />
-                                  Histórico do pedido
-                                </h4>
-                                <span className="text-[11px] text-[#5A606B]">
-                                  Registro cronológico de eventos
-                                </span>
-                              </div>
+                                    return (
+                                      <div
+                                        key={item.id}
+                                        className="p-4 flex items-center gap-4"
+                                      >
+                                        <div className="w-16 h-16 rounded-lg bg-white border border-[#DBD6BE]/70 flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+                                          {itemPreview ? (
+                                            <img
+                                              src={itemPreview}
+                                              alt={`Ecobag personalizada ${sizeSpec.name}`}
+                                              referrerPolicy="no-referrer"
+                                              className="w-full h-full object-contain"
+                                            />
+                                          ) : (
+                                            <ShoppingBag className="w-6 h-6 text-[#536895]" />
+                                          )}
+                                        </div>
 
-                              <div className="space-y-2">
-                                {completedHistory.map((entry) => {
-                                  const isCustomerConfirm =
-                                    entry.source === 'customer_confirmation';
-                                  return (
-                                    <div
-                                      key={`hist-${entry.step}-${entry.status}`}
-                                      className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-wrap items-start justify-between gap-2 ${
-                                        isCustomerConfirm
-                                          ? 'border-[#1F5E3B]/35 bg-[#1F5E3B]/6'
-                                          : 'border-[#E5E2D8] bg-[#FAF9F5]'
-                                      }`}
-                                    >
-                                      <div className="space-y-0.5">
-                                        <p
-                                          className={`font-semibold ${
-                                            isCustomerConfirm
-                                              ? 'text-[#184B2E]'
-                                              : 'text-[#181A1F]'
-                                          }`}
-                                        >
-                                          {entry.status}
-                                        </p>
-                                        {entry.note && (
-                                          <p className="text-[11px] text-[#5A606B]">
-                                            {entry.note}
+                                        <div className="min-w-0 flex-1 space-y-1">
+                                          <p className="text-sm font-semibold text-[#181A1F]">
+                                            Ecobag Personalizada
                                           </p>
-                                        )}
-                                      </div>
-                                      {entry.timestamp && (
-                                        <span className="text-[11px] font-mono text-[#5A606B] shrink-0">
-                                          {formatDateTimeBR(entry.timestamp)}
-                                        </span>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
+                                          <p className="text-xs text-[#5A606B]">
+                                            Tamanho: {sizeSpec.name} (
+                                            {sizeSpec.widthCm} ×{' '}
+                                            {sizeSpec.heightCm} ×{' '}
+                                            {sizeSpec.depthCm} cm)
+                                          </p>
+                                          <p className="text-xs text-[#5A606B] tabular-nums">
+                                            Quantidade: {item.quantity} · Valor
+                                            unitário:{' '}
+                                            <span className="font-mono text-[#181A1F]">
+                                              {formatBRL(item.unitPrice)}
+                                            </span>
+                                          </p>
+                                        </div>
 
-                          {/* Itens & Valores */}
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2 border-t border-[#E5E2D8]">
-                            <div className="space-y-3">
-                              <h4 className="text-sm font-semibold text-[#181A1F]">
-                                Ecobags personalizadas
-                              </h4>
-                              {selectedOrder.items.map((item) => (
-                                <div
-                                  key={item.id}
-                                  className="flex items-center gap-3 p-3 rounded-xl bg-[#FAF9F5] border border-[#E5E2D8]"
-                                >
-                                  <img
-                                    src={item.previewDataUrl}
-                                    alt={`Ecobag ${item.configuration.size}`}
-                                    className="w-12 h-12 rounded-lg bg-white object-contain p-1"
-                                  />
-                                  <div className="min-w-0 flex-1 text-xs">
+                                        <div className="text-right shrink-0">
+                                          <p className="text-[11px] text-[#5A606B]">
+                                            Total
+                                          </p>
+                                          <p className="text-sm font-semibold font-mono tabular-nums text-[#181A1F]">
+                                            {formatBRL(itemTotal)}
+                                          </p>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {/* Resumo financeiro */}
+                              <div className="lg:col-span-5 space-y-3">
+                                <h2 className="text-base font-semibold text-[#181A1F]">
+                                  Resumo financeiro
+                                </h2>
+
+                                <div className="rounded-xl bg-[#FAF8F4] border border-[#DBD6BE]/70 p-4 sm:p-5 space-y-4 text-xs">
+                                  <div className="space-y-1 pb-3 border-b border-[#DBD6BE]/60">
                                     <p className="font-semibold text-[#181A1F]">
-                                      {BAG_SIZES[item.configuration.size].name}
+                                      Endereço de entrega
+                                    </p>
+                                    <p className="text-[#5A606B] leading-relaxed">
+                                      {selectedOrder.shippingAddress.street},{' '}
+                                      {selectedOrder.shippingAddress.number}
+                                      {selectedOrder.shippingAddress.complement
+                                        ? ` · ${selectedOrder.shippingAddress.complement}`
+                                        : ''}
+                                      <br />
+                                      {selectedOrder.shippingAddress.neighborhood}{' '}
+                                      · {selectedOrder.shippingAddress.city}/
+                                      {selectedOrder.shippingAddress.state} · CEP{' '}
+                                      <span className="font-mono">
+                                        {selectedOrder.shippingAddress.cep}
+                                      </span>
+                                    </p>
+                                  </div>
+
+                                  <div className="space-y-1 pb-3 border-b border-[#DBD6BE]/60">
+                                    <p className="font-semibold text-[#181A1F]">
+                                      Pagamento
                                     </p>
                                     <p className="text-[#5A606B]">
-                                      Qtd: {item.quantity} ·{' '}
-                                      {item.configuration.elements.length}{' '}
-                                      elemento(s)
+                                      {cleanPaymentText(
+                                        selectedOrder.payment.label
+                                      )}{' '}
+                                      ·{' '}
+                                      <span className="text-[#536895] font-medium">
+                                        {cleanPaymentText(
+                                          selectedOrder.payment.status
+                                        )}
+                                      </span>
                                     </p>
                                   </div>
-                                  <span className="text-xs font-mono font-semibold tabular-nums">
-                                    {formatBRL(item.unitPrice * item.quantity)}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
 
-                            <div className="space-y-3 text-xs">
-                              <h4 className="text-sm font-semibold text-[#181A1F]">
-                                Resumo financeiro e entrega
-                              </h4>
-                              <div className="rounded-xl bg-[#FAF9F5] border border-[#E5E2D8] p-4 space-y-2">
-                                <p className="text-[#2D3139]">
-                                  <strong>Entrega:</strong>{' '}
-                                  {selectedOrder.shippingAddress.street},{' '}
-                                  {selectedOrder.shippingAddress.number} —{' '}
-                                  {selectedOrder.shippingAddress.city}/
-                                  {selectedOrder.shippingAddress.state} (CEP{' '}
-                                  {selectedOrder.shippingAddress.cep})
-                                </p>
-                                <div className="pt-2 border-t border-[#E5E2D8] space-y-1">
-                                  <div className="flex justify-between">
-                                    <span className="text-[#5A606B]">
-                                      Subtotal dos produtos
-                                    </span>
-                                    <span className="font-mono tabular-nums">
-                                      {formatBRL(
-                                        selectedOrder.pricing.subtotal
-                                      )}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-[#5A606B]">
-                                      Desconto (5%)
-                                    </span>
-                                    <span className="font-mono tabular-nums text-[#536895]">
-                                      -
-                                      {formatBRL(
-                                        selectedOrder.pricing.discountAmount
-                                      )}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between pt-1.5 border-t border-[#E5E2D8] font-semibold text-sm">
-                                    <span>Total pago</span>
-                                    <span className="font-mono tabular-nums">
-                                      {formatBRL(selectedOrder.pricing.total)}
-                                    </span>
+                                  <div className="space-y-2">
+                                    <div className="flex justify-between">
+                                      <span className="text-[#5A606B]">
+                                        Subtotal dos produtos
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[#181A1F]">
+                                        {formatBRL(
+                                          selectedOrder.pricing.subtotal
+                                        )}
+                                      </span>
+                                    </div>
+
+                                    <div className="flex justify-between">
+                                      <span className="text-[#5A606B]">
+                                        Desconto aplicado
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[#536895]">
+                                        {selectedOrder.pricing.discountAmount >
+                                        0
+                                          ? `-${formatBRL(selectedOrder.pricing.discountAmount)}`
+                                          : formatBRL(0)}
+                                      </span>
+                                    </div>
+
+                                    <div className="flex justify-between">
+                                      <span className="text-[#5A606B]">
+                                        Frete
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[#181A1F]">
+                                        {formatBRL(
+                                          selectedOrder.pricing.shippingFee ?? 0
+                                        )}
+                                      </span>
+                                    </div>
+
+                                    <div className="flex justify-between items-baseline pt-2.5 border-t border-[#DBD6BE]/70">
+                                      <span className="text-sm font-semibold text-[#181A1F]">
+                                        Total pago
+                                      </span>
+                                      <span className="text-base font-semibold font-mono tabular-nums text-[#536895]">
+                                        {formatBRL(selectedOrder.pricing.total)}
+                                      </span>
+                                    </div>
                                   </div>
                                 </div>
-                                <p className="pt-2 text-[11px] text-[#5A606B]">
-                                  Payload ERP/WMS preparado para o módulo
-                                  &ldquo;{selectedOrder.erpPayload.targetModule}&rdquo;.
-                                </p>
                               </div>
                             </div>
                           </div>
-                        </div>
                         );
                       })()}
                     </>
@@ -1400,12 +1778,15 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 <section className="space-y-6">
                   <form
                     onSubmit={handleSubmitComplaint}
-                    className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-4"
+                    className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-4"
                   >
                     <div>
-                      <h2 className="text-xl font-semibold text-[#181A1F]">
+                      <h1
+                        className="text-xl font-semibold text-[#181A1F]"
+                        style={{ fontFamily: 'var(--font-display)' }}
+                      >
                         Atendimento e reclamações
-                      </h2>
+                      </h1>
                       <p className="text-xs text-[#5A606B] mt-0.5">
                         Registre solicitações sobre seu pedido e anexe fotos
                         para agilizar a análise.
@@ -1420,7 +1801,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         <select
                           value={ticketOrderCode}
                           onChange={(e) => setTicketOrderCode(e.target.value)}
-                          className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2.5 text-xs"
+                          className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2.5 text-xs focus:outline-none focus:border-[#536895]"
                         >
                           {orders.length === 0 ? (
                             <option value="Atendimento geral">
@@ -1445,7 +1826,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                           onChange={(e) =>
                             setTicketReason(e.target.value as ComplaintReason)
                           }
-                          className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3 py-2.5 text-xs"
+                          className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2.5 text-xs focus:outline-none focus:border-[#536895]"
                         >
                           {COMPLAINT_REASONS.map((r) => (
                             <option key={r} value={r}>
@@ -1466,12 +1847,12 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         value={ticketDesc}
                         onChange={(e) => setTicketDesc(e.target.value)}
                         placeholder="Descreva o ocorrido com detalhes..."
-                        className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                        className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                       />
                     </div>
 
                     <div className="space-y-2">
-                      <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-dashed border-[#536895] bg-[#536895]/6 text-xs font-semibold text-[#536895] cursor-pointer hover:bg-[#536895]/12">
+                      <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-dashed border-[#536895] bg-[#536895]/6 text-xs font-semibold text-[#536895] cursor-pointer hover:bg-[#536895]/10 transition-colors">
                         <Paperclip className="w-3.5 h-3.5" />
                         Anexar imagens (até 4 fotos)
                         <input
@@ -1491,7 +1872,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                           {ticketFiles.map((f, idx) => (
                             <div
                               key={idx}
-                              className="relative w-16 h-16 rounded-lg border border-[#DBD6BE] overflow-hidden bg-[#FAF9F5]"
+                              className="relative w-16 h-16 rounded-lg border border-[#DBD6BE] overflow-hidden bg-[#FAF8F4]"
                             >
                               <img
                                 src={f.dataUrl}
@@ -1518,7 +1899,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                     <div className="flex items-center gap-3">
                       <button
                         type="submit"
-                        className="px-5 py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D]"
+                        className="px-5 py-2.5 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors"
                       >
                         Enviar solicitação
                       </button>
@@ -1530,10 +1911,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                     </div>
                   </form>
 
-                  <div className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-4">
-                    <h3 className="text-base font-semibold text-[#181A1F]">
+                  <div className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-4">
+                    <h2 className="text-base font-semibold text-[#181A1F]">
                       Andamento das solicitações ({complaints.length})
-                    </h3>
+                    </h2>
                     {complaints.length === 0 ? (
                       <p className="text-xs text-[#5A606B]">
                         Nenhuma solicitação registrada até o momento.
@@ -1543,7 +1924,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         {complaints.map((t) => (
                           <div
                             key={t.id}
-                            className="rounded-xl border border-[#E5E2D8] bg-[#FAF9F5] p-4 space-y-2"
+                            className="rounded-lg border border-[#DBD6BE]/70 bg-[#FAF8F4] p-4 space-y-2"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="text-xs font-semibold font-mono text-[#181A1F]">
@@ -1571,7 +1952,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                 ))}
                               </div>
                             )}
-                            <div className="pt-2 border-t border-[#E5E2D8] text-[11px] text-[#5A606B]">
+                            <div className="pt-2 border-t border-[#DBD6BE]/60 text-[11px] text-[#5A606B]">
                               {t.updates[0]?.message}
                             </div>
                           </div>
@@ -1592,12 +1973,12 @@ export const AccountPage: React.FC<AccountPageProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="confirm-delivery-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
         >
-          <div className="w-full max-w-md rounded-2xl bg-white border border-[#E5E2D8] p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-md rounded-xl bg-white border border-[#DBD6BE] p-6 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-[#1F5E3B]/10 text-[#1F5E3B] flex items-center justify-center shrink-0">
+                <div className="w-9 h-9 rounded-lg bg-[#536895]/10 text-[#536895] flex items-center justify-center shrink-0">
                   <PackageCheck className="w-5 h-5" />
                 </div>
                 <h3
@@ -1611,7 +1992,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 type="button"
                 onClick={() => setConfirmDeliveryOrder(null)}
                 aria-label="Fechar confirmação"
-                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF9F5]"
+                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF8F4]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1635,14 +2016,14 @@ export const AccountPage: React.FC<AccountPageProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmDeliveryOrder(null)}
-                className="px-4 py-2 rounded-xl border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
+                className="px-4 py-2 rounded-lg border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
               >
                 Cancelar
               </button>
               <button
                 type="button"
                 onClick={() => handleConfirmDelivery(confirmDeliveryOrder)}
-                className="px-4 py-2 rounded-xl bg-[#1F5E3B] text-white text-xs font-semibold hover:bg-[#184B2E] transition-colors"
+                className="px-4 py-2 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
               >
                 Confirmar entrega
               </button>
@@ -1657,13 +2038,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="order-review-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
         >
-          <div className="w-full max-w-md rounded-2xl bg-white border border-[#E5E2D8] p-6 shadow-xl space-y-5">
+          <div className="w-full max-w-md rounded-xl bg-white border border-[#DBD6BE] p-6 space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-[#C8984C]/15 text-[#C8984C] flex items-center justify-center shrink-0">
-                  <Star className="w-5 h-5 fill-[#C8984C]" />
+                <div className="w-9 h-9 rounded-lg bg-[#536895]/10 text-[#536895] flex items-center justify-center shrink-0">
+                  <Star className="w-5 h-5 fill-[#536895]" />
                 </div>
                 <div>
                   <h3
@@ -1681,7 +2062,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 type="button"
                 onClick={() => setReviewModalOrder(null)}
                 aria-label="Fechar avaliação"
-                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF9F5]"
+                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF8F4]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1689,7 +2070,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
             {reviewThankYou?.orderId === reviewModalOrder.id ? (
               <div className="space-y-4 py-2 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-[#1F5E3B]/10 text-[#1F5E3B] flex items-center justify-center mx-auto">
+                <div className="w-12 h-12 rounded-xl bg-[#536895]/10 text-[#536895] flex items-center justify-center mx-auto">
                   <CheckCircle2 className="w-6 h-6" />
                 </div>
                 <div className="space-y-1.5">
@@ -1712,7 +2093,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                       key={starValue}
                       className={`w-6 h-6 ${
                         starValue <= reviewThankYou.rating
-                          ? 'text-[#C8984C] fill-[#C8984C]'
+                          ? 'text-[#536895] fill-[#536895]'
                           : 'text-[#DBD6BE]'
                       }`}
                     />
@@ -1721,7 +2102,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setReviewModalOrder(null)}
-                  className="w-full py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
+                  className="w-full py-2.5 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
                 >
                   Concluir
                 </button>
@@ -1749,13 +2130,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                           aria-label={`${starValue} ${
                             starValue === 1 ? 'estrela' : 'estrelas'
                           }`}
-                          className="p-1.5 rounded-xl transition-transform hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#536895]"
+                          className="p-1.5 rounded-lg transition-transform hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#536895]"
                         >
                           <Star
                             className={`w-8 h-8 transition-colors ${
                               active
-                                ? 'text-[#C8984C] fill-[#C8984C]'
-                                : 'text-[#DBD6BE] hover:text-[#C8984C]'
+                                ? 'text-[#536895] fill-[#536895]'
+                                : 'text-[#DBD6BE] hover:text-[#536895]'
                             }`}
                           />
                         </button>
@@ -1780,7 +2161,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                     value={reviewComment}
                     onChange={(e) => setReviewComment(e.target.value)}
                     placeholder="Escreva um comentário sobre a sua ecobag ou atendimento..."
-                    className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                    className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
                 </div>
 
@@ -1792,14 +2173,14 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   <button
                     type="button"
                     onClick={() => setReviewModalOrder(null)}
-                    className="px-4 py-2 rounded-xl border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
+                    className="px-4 py-2 rounded-lg border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
                   >
                     Agora não
                   </button>
                   <button
                     type="submit"
                     disabled={reviewSubmitting || reviewStars < 1}
-                    className="px-5 py-2.5 rounded-xl bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-50"
+                    className="px-5 py-2.5 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-50"
                   >
                     {reviewSubmitting ? 'Enviando...' : 'Enviar avaliação'}
                   </button>

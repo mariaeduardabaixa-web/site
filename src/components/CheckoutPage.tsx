@@ -278,12 +278,12 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
     const paymentLabel =
       paymentMethod === 'credit_card_demo'
-        ? `Cartão de Crédito (Demonstrativo)${
+        ? `Cartão de Crédito${
             cardDisplayLast4 ? ` •••• ${cardDisplayLast4.slice(-4)}` : ''
           }`
         : paymentMethod === 'pix_demo'
-          ? 'PIX Instantâneo (Demonstrativo)'
-          : 'Boleto Bancário (Demonstrativo)';
+          ? 'PIX Instantâneo'
+          : 'Boleto Bancário';
 
     const nowIso = new Date().toISOString();
     const orderCode = `IE-${String(Math.floor(10000 + Math.random() * 89999))}`;
@@ -315,7 +315,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
             : undefined,
         installments:
           paymentMethod === 'credit_card_demo' ? installments : undefined,
-        status: 'Aprovado (Demonstrativo)',
+        status: 'Aprovado',
         paidAt: nowIso,
       },
       isDemonstrativeTracking: true,
@@ -347,7 +347,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
         <div className="flex items-center gap-1.5 text-xs font-medium text-[#5A606B]">
           <Lock className="w-3.5 h-3.5 text-[#536895]" />
-          <span>Finalização demonstrativa</span>
+          <span>Finalização segura</span>
         </div>
       </header>
 
@@ -584,25 +584,18 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               </div>
             </section>
 
-            {/* 3. Pagamento (Modo Demonstrativo) */}
+            {/* 3. Pagamento */}
             <section className="rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <CreditCard className="w-5 h-5 text-[#536895]" />
                   <h2 className="text-lg font-semibold text-[#181A1F]">
-                    3. Pagamento demonstrativo
+                    3. Pagamento
                   </h2>
                 </div>
-                <span className="text-[11px] font-medium text-[#5A606B]">
-                  Sem cobrança real
-                </span>
-              </div>
-
-              <div className="rounded-xl bg-[#F2EFE4] p-3 text-xs text-[#2D3139] flex items-start gap-2">
-                <ShieldCheck className="w-4 h-4 text-[#536895] shrink-0 mt-0.5" />
-                <span>
-                  Ambiente em modo demonstrativo: nenhuma cobrança real será
-                  efetuada e nenhum dado completo de cartão é armazenado.
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#5A606B]">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#536895]" />
+                  Ambiente protegido
                 </span>
               </div>
 
@@ -611,13 +604,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   [
                     {
                       id: 'credit_card_demo',
-                      label: 'Cartão (Demo)',
+                      label: 'Cartão de crédito',
                       Icon: CreditCard,
                     },
-                    { id: 'pix_demo', label: 'PIX (Demo)', Icon: QrCode },
+                    { id: 'pix_demo', label: 'PIX', Icon: QrCode },
                     {
                       id: 'boleto_demo',
-                      label: 'Boleto (Demo)',
+                      label: 'Boleto',
                       Icon: Receipt,
                     },
                   ] as const
@@ -642,7 +635,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-[#5A606B] mb-1">
-                      Nome no cartão (opcional para demo)
+                      Nome impresso no cartão
                     </label>
                     <input
                       type="text"
@@ -654,7 +647,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-[#5A606B] mb-1">
-                      4 últimos dígitos (demo)
+                      4 últimos dígitos
                     </label>
                     <input
                       type="text"
@@ -669,7 +662,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   </div>
                   <div className="sm:col-span-3">
                     <label className="block text-xs font-medium text-[#5A606B] mb-1">
-                      Parcelamento simulado
+                      Parcelamento
                     </label>
                     <select
                       value={installments}
@@ -692,15 +685,15 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
               {paymentMethod === 'pix_demo' && (
                 <div className="rounded-xl border border-[#E5E2D8] bg-[#FAF9F5] p-4 text-xs text-[#5A606B]">
-                  Ao confirmar, o pagamento via PIX será aprovado imediatamente
-                  em modo demonstrativo.
+                  Ao confirmar, o pagamento via PIX será processado para
+                  liberação imediata do seu pedido.
                 </div>
               )}
 
               {paymentMethod === 'boleto_demo' && (
                 <div className="rounded-xl border border-[#E5E2D8] bg-[#FAF9F5] p-4 text-xs text-[#5A606B]">
-                  Ao confirmar, o pedido será registrado com compensação
-                  demonstrativa imediata.
+                  Ao confirmar, seu pedido será registrado para pagamento via
+                  boleto bancário.
                 </div>
               )}
             </section>
@@ -807,7 +800,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               <span>
                 {isSubmitting
                   ? 'Confirmando pedido...'
-                  : 'Confirmar pedido (demonstrativo)'}
+                  : 'Confirmar pedido'}
               </span>
             </button>
           </aside>

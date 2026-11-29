@@ -230,22 +230,12 @@ function buildTimeline(activeStepIndex: number, createdAtIso: string) {
     0,
     Math.min(ORDER_TIMELINE_STEPS.length - 1, activeStepIndex)
   );
-  const baseMs = Number.isNaN(new Date(createdAtIso).getTime())
-    ? Date.now()
-    : new Date(createdAtIso).getTime();
 
   return ORDER_TIMELINE_STEPS.map((status, idx) => ({
     step: idx + 1,
     status,
     completed: idx <= safeIdx,
-    timestamp:
-      idx <= safeIdx
-        ? new Date(baseMs + idx * 3600 * 1000).toISOString()
-        : undefined,
-    note:
-      idx === safeIdx
-        ? 'Etapa atual (atualização demonstrativa)'
-        : undefined,
+    timestamp: idx === 0 ? createdAtIso : undefined,
   }));
 }
 
@@ -806,7 +796,7 @@ async function hydrateOrderRow(
       label?: string;
       last4?: string;
       installments?: number;
-      status?: 'Aprovado (Demonstrativo)';
+      status?: 'Aprovado' | 'Aprovado (Demonstrativo)';
       paidAt?: string;
     };
     erpPayload?: Record<string, unknown>;
@@ -886,7 +876,7 @@ async function hydrateOrderRow(
           label?: string;
           last4?: string;
           installments?: number;
-          status?: 'Aprovado (Demonstrativo)';
+          status?: 'Aprovado' | 'Aprovado (Demonstrativo)';
           paidAt?: string;
         } | null>(
           readField(firstPay, pagMeta, ['obsrvacoes', 'observacoes']),
@@ -918,10 +908,10 @@ async function hydrateOrderRow(
 
   const payment = eventosJson?.payment ?? {
     method: payObs?.method ?? ('credit_card_demo' as const),
-    label: payObs?.label ?? 'Pagamento Demonstrativo',
+    label: payObs?.label ?? 'Cartão de Crédito',
     last4: payObs?.last4,
     installments: payObs?.installments,
-    status: 'Aprovado (Demonstrativo)' as const,
+    status: 'Aprovado' as const,
     paidAt: payObs?.paidAt ?? createdAt,
   };
 
@@ -1679,12 +1669,12 @@ nocodbRouter.post(
       const orderCode = `IE-${String(Math.floor(10000 + Math.random() * 89999))}`;
       const paymentLabel =
         paymentMethod === 'credit_card_demo'
-          ? `Cartão de Crédito (Demonstrativo)${
+          ? `Cartão de Crédito${
               last4Digits ? ` •••• ${last4Digits}` : ''
             }`
           : paymentMethod === 'pix_demo'
-            ? 'PIX Instantâneo (Demonstrativo)'
-            : 'Boleto Bancário (Demonstrativo)';
+            ? 'PIX Instantâneo'
+            : 'Boleto Bancário';
 
       const paymentInfo = {
         method: paymentMethod,
@@ -1694,7 +1684,7 @@ nocodbRouter.post(
             ? last4Digits || '0000'
             : undefined,
         installments,
-        status: 'Aprovado (Demonstrativo)' as const,
+        status: 'Aprovado' as const,
         paidAt: nowIso,
       };
 
@@ -1766,7 +1756,7 @@ nocodbRouter.post(
         { aliases: ['statuspagamento'], value: 'Pago' },
         {
           aliases: ['provedorpagamento'],
-          value: 'Demonstrativo Inside Ecobag',
+          value: 'Inside Ecobag',
         },
         { aliases: ['referenciapagamento'], value: `PAY-${orderCode}` },
         { aliases: ['briefingpersonalizacao'], value: briefingSummary },
@@ -2026,7 +2016,7 @@ nocodbRouter.post(
         { aliases: ['statusdopagamento'], value: 'aprovado' },
         {
           aliases: ['provedordopagamento'],
-          value: 'Demonstrativo Inside Ecobag',
+          value: 'Inside Ecobag',
         },
         { aliases: ['referenciadopagamento'], value: `PAY-${orderCode}` },
         { aliases: ['datadopagamento'], value: nowIso.slice(0, 10) },
