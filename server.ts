@@ -12,7 +12,39 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '30mb' }));
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (
+        err &&
+        typeof err === 'object' &&
+        'type' in err &&
+        (err as { type?: string }).type === 'entity.too.large'
+      ) {
+        if (req.path.startsWith('/api/')) {
+          res.status(413).json({
+            error:
+              'Os arquivos enviados no pedido excedem o tamanho máximo suportado. Tente reduzir a resolução das imagens enviadas.',
+            code: 'PAYLOAD_TOO_LARGE',
+          });
+          return;
+        }
+      }
+      if (err instanceof SyntaxError && req.path.startsWith('/api/')) {
+        res.status(400).json({
+          error: 'Formato de dados inválido na requisição.',
+          code: 'INVALID_JSON',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
   app.use('/api', nocodbRouter);
 
   if (process.env.NODE_ENV !== 'production') {

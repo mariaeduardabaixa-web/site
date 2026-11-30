@@ -4,6 +4,8 @@ import {
   BagSizeSpec,
   CartItem,
   CustomerProfile,
+  ErpLoyaltySyncInfo,
+  LoyaltyState,
   Order,
   OrderDeliveryConfirmation,
   OrderReview,
@@ -23,8 +25,7 @@ export class ApiClientError extends Error {
 
 export function isNocoNotConfiguredError(err: unknown): boolean {
   return (
-    err instanceof ApiClientError &&
-    (err.code === 'NOCODB_NOT_CONFIGURED' || err.status === 503)
+    err instanceof ApiClientError && err.code === 'NOCODB_NOT_CONFIGURED'
   );
 }
 
@@ -38,7 +39,10 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
         ...(init?.headers ?? {}),
       },
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
     throw new ApiClientError(
       'Não foi possível conectar ao servidor da aplicação.',
       503,
@@ -133,6 +137,21 @@ export const apiClient = {
     });
   },
 
+  async lookupCep(
+    cep: string,
+    signal?: AbortSignal
+  ): Promise<{
+    cep: string;
+    street: string;
+    neighborhood: string;
+    city: string;
+    state: string;
+    source: 'viacep' | 'brasilapi';
+  }> {
+    const digits = (cep ?? '').replace(/\D/g, '');
+    return apiFetch(`/api/cep/${encodeURIComponent(digits)}`, { signal });
+  },
+
   async createAddress(input: {
     customerId: string;
     customerEmail?: string;
@@ -141,6 +160,7 @@ export const apiClient = {
     street: string;
     number: string;
     complement?: string;
+    reference?: string;
     neighborhood: string;
     city: string;
     state: string;
@@ -178,6 +198,18 @@ export const apiClient = {
     return promise;
   },
 
+  async getLoyalty(
+    customerId: string,
+    email?: string
+  ): Promise<{ loyalty: LoyaltyState; erpSync: ErpLoyaltySyncInfo }> {
+    const params = new URLSearchParams();
+    if (customerId) params.set('customerId', customerId);
+    if (email) params.set('email', email);
+    return apiFetch<{ loyalty: LoyaltyState; erpSync: ErpLoyaltySyncInfo }>(
+      `/api/fidelidade?${params.toString()}`
+    );
+  },
+
   async createOrder(input: {
     customer: {
       name: string;
@@ -192,6 +224,8 @@ export const apiClient = {
       last4?: string;
       installments?: number;
     };
+    idempotencyKey?: string;
+    loyaltyCouponCode?: string;
   }): Promise<{ order: Order; customer: CustomerProfile }> {
     return apiFetch('/api/pedidos', {
       method: 'POST',

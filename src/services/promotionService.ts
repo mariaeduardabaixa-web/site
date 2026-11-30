@@ -74,11 +74,22 @@ export function calculateOrderPricing(params: {
   emailToCheck?: string;
   address?: Partial<Address> | null;
   hasAddressProvided?: boolean;
+  applyLoyaltyCoupon?: boolean;
+  loyaltyCouponCode?: string;
 }): PromotionCalculation {
-  const { items, customer, customerOrders, allOrders, emailToCheck } = params;
+  const {
+    items,
+    customer,
+    customerOrders,
+    allOrders,
+    emailToCheck,
+    applyLoyaltyCoupon,
+    loyaltyCouponCode,
+  } = params;
 
   const rawSubtotal = items.reduce(
-    (sum, item) => sum + Math.max(0, item.unitPrice) * Math.max(1, item.quantity),
+    (sum, item) =>
+      sum + Math.max(0, Number(item.unitPrice) || 0) * Math.max(1, Number(item.quantity) || 1),
     0
   );
   const subtotal = Math.round(rawSubtotal * 100) / 100;
@@ -94,6 +105,38 @@ export function calculateOrderPricing(params: {
       freeShippingApplied: false,
       total: 0,
       reason: 'Carrinho vazio.',
+      loyaltyCouponApplied: false,
+    };
+  }
+
+  // Check if customer selected a valid available 20% Loyalty Card reward coupon
+  const availableLoyaltyCoupon = customer?.loyalty?.availableCoupon ?? null;
+  const requestedCode = (loyaltyCouponCode ?? '').trim().toUpperCase();
+  const matchedLoyaltyCoupon =
+    applyLoyaltyCoupon &&
+    availableLoyaltyCoupon &&
+    availableLoyaltyCoupon.status === 'available' &&
+    (!requestedCode ||
+      availableLoyaltyCoupon.code.trim().toUpperCase() === requestedCode)
+      ? availableLoyaltyCoupon
+      : null;
+
+  if (matchedLoyaltyCoupon) {
+    const discountRate = matchedLoyaltyCoupon.discountRate || 0.2;
+    const discountAmount = Math.round(subtotal * discountRate * 100) / 100;
+    const total = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+    return {
+      isEligible: false,
+      subtotal,
+      discountRate,
+      discountAmount,
+      shippingFee: 0,
+      originalShippingFee: 0,
+      freeShippingApplied: false,
+      total,
+      reason: `Cupom fidelidade ${matchedLoyaltyCoupon.code} (20% de desconto) aplicado.`,
+      loyaltyCouponApplied: true,
+      loyaltyCouponCode: matchedLoyaltyCoupon.code,
     };
   }
 
@@ -123,5 +166,6 @@ export function calculateOrderPricing(params: {
     freeShippingApplied: false,
     total,
     reason: eligibility.reason,
+    loyaltyCouponApplied: false,
   };
 }

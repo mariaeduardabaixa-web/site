@@ -1,18 +1,26 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Award,
   CheckCircle2,
   CreditCard,
   Gift,
+  Loader2,
   Lock,
   MapPin,
   QrCode,
   Receipt,
   ShieldCheck,
+  ShoppingBag,
   UserCheck,
 } from 'lucide-react';
 import { BAG_SIZES, formatBRL } from '../data/catalog';
-import { apiClient, isNocoNotConfiguredError } from '../services/apiClient';
+import {
+  ApiClientError,
+  apiClient,
+  isNocoNotConfiguredError,
+} from '../services/apiClient';
+import { reconcileLoyaltyState } from '../services/loyaltyService';
 import { calculateOrderPricing } from '../services/promotionService';
 import { storageService } from '../services/storageService';
 import {
@@ -23,6 +31,24 @@ import {
   PaymentMethod,
 } from '../types';
 import { BrandLogo } from './BrandLogo';
+
+const VALID_BRAZILIAN_UFS = new Set([
+  'AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO',
+  'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI',
+  'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
+]);
+
+function makeIdempotencyKey(): string {
+  return `ch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function formatCepMask(value: string): string {
+  const digits = value.replace(/\D/g, '').slice(0, 8);
+  if (digits.length > 5) {
+    return `${digits.slice(0, 5)}-${digits.slice(5)}`;
+  }
+  return digits;
+}
 
 interface CheckoutPageProps {
   items: CartItem[];
@@ -42,9 +68,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   onOrderConfirmed,
 }) => {
   // Auth / Identification mode
-  const [authMode, setAuthMode] = useState<'register' | 'login'>(
-    customer ? 'register' : 'register'
-  );
+  const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -59,26 +83,79 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   // Address & Shipping state
   const defaultAddr =
     customer?.addresses.find((a) => a.isDefault) ?? customer?.addresses[0];
-  const [cep, setCep] = useState(defaultAddr?.cep ?? '');
+  const [cep, setCep] = useState(formatCepMask(defaultAddr?.cep ?? ''));
   const [street, setStreet] = useState(defaultAddr?.street ?? '');
   const [number, setNumber] = useState(defaultAddr?.number ?? '');
   const [complement, setComplement] = useState(defaultAddr?.complement ?? '');
+  const [reference, setReference] = useState(defaultAddr?.reference ?? '');
   const [neighborhood, setNeighborhood] = useState(
     defaultAddr?.neighborhood ?? ''
   );
   const [city, setCity] = useState(defaultAddr?.city ?? '');
   const [stateUf, setStateUf] = useState(defaultAddr?.state ?? '');
+  const [cepLookupState, setCepLookupState] = useState<
+    'idle' | 'loading' | 'success' | 'not_found' | 'error'
+  >('idle');
+  const [cepFeedback, setCepFeedback] = useState<string | null>(null);
+  const lastQueriedCepRef = useRef<string>(
+    defaultAddr?.cep ? defaultAddr.cep.replace(/\D/g, '') : ''
+  );
+  const cepAbortRef = useRef<AbortController | null>(null);
+  const numberInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Payment demo state (never stores full card data)
+  // Payment state (never stores full card data)
   const [paymentMethod, setPaymentMethod] =
     useState<PaymentMethod>('credit_card_demo');
   const [cardDisplayLast4, setCardDisplayLast4] = useState('');
   const [cardHolder, setCardHolder] = useState('');
   const [installments, setInstallments] = useState(1);
 
+  // Loyalty coupon toggle/code state
+  const [applyLoyaltyCoupon, setApplyLoyaltyCoupon] = useState<boolean>(false);
+  const [customCouponInput, setCustomCouponInput] = useState('');
+
   const [formError, setFormError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Stable idempotency key per cart session; resets only if cart contents change
+  const cartSignature = useMemo(
+    () =>
+      items
+        .map((i) => `${i.id}:${i.quantity}:${i.configuration?.updatedAt ?? ''}`)
+        .join('|'),
+    [items]
+  );
+  const idempotencyKeyRef = useRef<string>(makeIdempotencyKey());
+  const prevCartSigRef = useRef<string>(cartSignature);
+  if (prevCartSigRef.current !== cartSignature) {
+    prevCartSigRef.current = cartSignature;
+    idempotencyKeyRef.current = makeIdempotencyKey();
+  }
+
+  // Keep loyalty status synchronized from server when customer opens checkout
+  useEffect(() => {
+    if (!customer?.id && !customer?.email) return;
+    let cancelled = false;
+    apiClient
+      .getLoyalty(customer.id, customer.email)
+      .then(({ loyalty }) => {
+        if (cancelled) return;
+        const updated = storageService.upsertCustomer({
+          ...customer,
+          loyalty,
+        });
+        onCustomerAuthenticated(updated);
+      })
+      .catch(() => {
+        // Keep current cached loyalty if offline
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Run on customer identity change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customer?.id, customer?.email]);
 
   const identifiedCustomer = useMemo(() => {
     if (customer) return customer;
@@ -87,6 +164,21 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
     return null;
   }, [customer, email]);
+
+  const availableLoyaltyCoupon =
+    identifiedCustomer?.loyalty?.availableCoupon &&
+    identifiedCustomer.loyalty.availableCoupon.status === 'available'
+      ? identifiedCustomer.loyalty.availableCoupon
+      : null;
+
+  useEffect(() => {
+    if (availableLoyaltyCoupon && !customCouponInput) {
+      setCustomCouponInput(availableLoyaltyCoupon.code);
+    }
+    if (!availableLoyaltyCoupon) {
+      setApplyLoyaltyCoupon(false);
+    }
+  }, [availableLoyaltyCoupon, customCouponInput]);
 
   const customerOrders = useMemo(() => {
     if (!identifiedCustomer) return [];
@@ -100,11 +192,137 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     street,
     number,
     complement,
+    reference: reference.trim() || undefined,
     neighborhood,
     city,
-    state: stateUf,
+    state: stateUf.trim().toUpperCase(),
     isDefault: true,
   };
+
+  useEffect(() => {
+    return () => {
+      cepAbortRef.current?.abort();
+    };
+  }, []);
+
+  const lookupCepAddress = async (cepDigits: string) => {
+    cepAbortRef.current?.abort();
+    const controller = new AbortController();
+    cepAbortRef.current = controller;
+    lastQueriedCepRef.current = cepDigits;
+
+    setCepLookupState('loading');
+    setCepFeedback(null);
+
+    const applyResolvedAddress = (resolved: {
+      street: string;
+      neighborhood: string;
+      city: string;
+      state: string;
+    }) => {
+      setStreet(resolved.street || '');
+      setNeighborhood(resolved.neighborhood || '');
+      setCity(resolved.city || '');
+      setStateUf((resolved.state || '').toUpperCase());
+      setCepLookupState('success');
+      if (!resolved.street && !resolved.neighborhood) {
+        setCepFeedback(
+          'CEP encontrado. Complete rua e bairro manualmente e informe o número.'
+        );
+      } else {
+        setCepFeedback(null);
+      }
+      if (!number.trim()) {
+        window.requestAnimationFrame(() => {
+          numberInputRef.current?.focus();
+        });
+      }
+    };
+
+    try {
+      const res = await apiClient.lookupCep(cepDigits, controller.signal);
+      if (controller.signal.aborted) return;
+      applyResolvedAddress(res);
+      return;
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+
+      if (err instanceof ApiClientError && err.status === 404) {
+        setCepLookupState('not_found');
+        setCepFeedback(
+          'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.'
+        );
+        return;
+      }
+
+      // Se a rota backend falhar por rede, tenta ViaCEP diretamente antes de cair no preenchimento manual
+      if (
+        err instanceof ApiClientError &&
+        err.code === 'NETWORK_ERROR'
+      ) {
+        try {
+          const directRes = await fetch(
+            `https://viacep.com.br/ws/${cepDigits}/json/`,
+            { signal: controller.signal }
+          );
+          if (directRes.ok) {
+            const directData = (await directRes.json()) as {
+              logradouro?: string;
+              bairro?: string;
+              localidade?: string;
+              uf?: string;
+              erro?: boolean | string;
+            };
+            if (controller.signal.aborted) return;
+            if (directData?.erro === true || directData?.erro === 'true') {
+              setCepLookupState('not_found');
+              setCepFeedback(
+                'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.'
+              );
+              return;
+            }
+            if (directData?.localidade && directData?.uf) {
+              applyResolvedAddress({
+                street: directData.logradouro ?? '',
+                neighborhood: directData.bairro ?? '',
+                city: directData.localidade,
+                state: directData.uf,
+              });
+              return;
+            }
+          }
+        } catch {
+          if (controller.signal.aborted) return;
+        }
+      }
+
+      setCepLookupState('error');
+      setCepFeedback(
+        'Não foi possível consultar o CEP no momento. Você pode preencher o endereço manualmente.'
+      );
+    }
+  };
+
+  const handleCepChange = (rawValue: string) => {
+    const masked = formatCepMask(rawValue);
+    setCep(masked);
+    const digits = masked.replace(/\D/g, '');
+    if (digits.length < 8) {
+      cepAbortRef.current?.abort();
+      lastQueriedCepRef.current = '';
+      setCepLookupState('idle');
+      setCepFeedback(null);
+      return;
+    }
+    if (digits !== lastQueriedCepRef.current) {
+      void lookupCepAddress(digits);
+    }
+  };
+
+  const activeCouponCodeToUse = applyLoyaltyCoupon
+    ? (customCouponInput.trim() || availableLoyaltyCoupon?.code || '').toUpperCase()
+    : '';
 
   const pricing = calculateOrderPricing({
     items,
@@ -112,23 +330,29 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     customerOrders,
     allOrders,
     emailToCheck: email,
+    applyLoyaltyCoupon,
+    loyaltyCouponCode: activeCouponCodeToUse,
   });
 
-  const handleLoginSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleLoginSubmit = async (e?: React.FormEvent | React.KeyboardEvent) => {
+    if (e) e.preventDefault();
     setLoginError(null);
-    if (!loginEmail.trim()) return;
+    const trimmedEmail = loginEmail.trim();
+    if (!trimmedEmail) {
+      setLoginError('Informe seu e-mail cadastrado para entrar.');
+      return;
+    }
 
     setIsLoggingIn(true);
     try {
       let found: CustomerProfile | null = null;
       try {
-        const res = await apiClient.loginByEmail(loginEmail.trim());
+        const res = await apiClient.loginByEmail(trimmedEmail);
         found = storageService.upsertCustomer(res.customer);
         storageService.mergeOrdersFromServer(res.orders);
       } catch (err) {
         if (isNocoNotConfiguredError(err)) {
-          found = storageService.findCustomerByEmail(loginEmail);
+          found = storageService.findCustomerByEmail(trimmedEmail);
         } else {
           setLoginError(
             err instanceof Error
@@ -153,13 +377,18 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       setSaveForFuture(found.savedForFuture);
       const addr = found.addresses.find((a) => a.isDefault) ?? found.addresses[0];
       if (addr) {
-        setCep(addr.cep);
+        const masked = formatCepMask(addr.cep);
+        lastQueriedCepRef.current = masked.replace(/\D/g, '');
+        setCep(masked);
         setStreet(addr.street);
         setNumber(addr.number);
         setComplement(addr.complement ?? '');
+        setReference(addr.reference ?? '');
         setNeighborhood(addr.neighborhood);
         setCity(addr.city);
         setStateUf(addr.state);
+        setCepLookupState('idle');
+        setCepFeedback(null);
       }
     } finally {
       setIsLoggingIn(false);
@@ -168,22 +397,51 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
   const handleConfirmOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setFormError(null);
 
-    if (!name.trim() || !email.trim() || !phone.trim()) {
-      setFormError('Informe nome, e-mail e telefone para concluir o pedido.');
+    if (items.length === 0) {
+      setFormError('Seu carrinho está vazio. Adicione uma ecobag antes de finalizar.');
       return;
     }
 
+    const cleanName = name.trim();
+    const cleanEmail = email.trim();
+    const cleanPhone = phone.trim();
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+
+    if (!cleanName || !cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setFormError('Informe um nome completo e um e-mail válido.');
+      return;
+    }
+
+    if (phoneDigits.length < 8) {
+      setFormError('Informe um telefone ou WhatsApp válido com DDD.');
+      return;
+    }
+
+    const cepDigits = cep.replace(/\D/g, '');
+    const normalizedUf = stateUf.trim().toUpperCase();
     if (
-      cep.replace(/\D/g, '').length < 8 ||
+      cepDigits.length !== 8 ||
       !street.trim() ||
       !number.trim() ||
       !neighborhood.trim() ||
       !city.trim() ||
-      !stateUf.trim()
+      !VALID_BRAZILIAN_UFS.has(normalizedUf)
     ) {
-      setFormError('Preencha todos os campos obrigatórios do endereço de entrega.');
+      setFormError(
+        'Preencha corretamente todo o endereço de entrega (CEP com 8 dígitos e UF brasileira válida, ex: SP).'
+      );
+      return;
+    }
+
+    if (
+      paymentMethod === 'credit_card_demo' &&
+      cardDisplayLast4.length > 0 &&
+      cardDisplayLast4.length < 4
+    ) {
+      setFormError('Informe os 4 últimos dígitos do cartão ou deixe o campo em branco.');
       return;
     }
 
@@ -191,20 +449,21 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     try {
       const response = await apiClient.createOrder({
         customer: {
-          name: name.trim(),
-          email: email.trim(),
-          phone: phone.trim(),
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone,
           savedForFuture: saveForFuture,
         },
         shippingAddress: {
           label: currentAddress.label,
           cep: currentAddress.cep,
-          street: currentAddress.street,
-          number: currentAddress.number,
-          complement: currentAddress.complement,
-          neighborhood: currentAddress.neighborhood,
-          city: currentAddress.city,
-          state: currentAddress.state,
+          street: currentAddress.street.trim(),
+          number: currentAddress.number.trim(),
+          complement: currentAddress.complement?.trim(),
+          reference: reference.trim() || undefined,
+          neighborhood: currentAddress.neighborhood.trim(),
+          city: currentAddress.city.trim(),
+          state: normalizedUf,
           isDefault: currentAddress.isDefault,
         },
         items,
@@ -217,8 +476,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
           installments:
             paymentMethod === 'credit_card_demo' ? installments : undefined,
         },
+        idempotencyKey: idempotencyKeyRef.current,
+        ...(activeCouponCodeToUse
+          ? { loyaltyCouponCode: activeCouponCodeToUse }
+          : {}),
       });
 
+      idempotencyKeyRef.current = makeIdempotencyKey();
       onOrderConfirmed(response.order, response.customer);
       return;
     } catch (err) {
@@ -226,7 +490,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         setFormError(
           err instanceof Error
             ? err.message
-            : 'Erro ao registrar pedido no servidor NocoDB.'
+            : 'Não foi possível concluir seu pedido no momento. Seus dados foram preservados; tente novamente.'
         );
         return;
       }
@@ -234,21 +498,23 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       setIsSubmitting(false);
     }
 
-    // Fallback local apenas quando o NocoDB ainda não estiver configurado neste ambiente (HTTP 503)
+    // Fallback local exclusivamente quando o ambiente estiver sem NocoDB configurado
     const finalPricing = calculateOrderPricing({
       items,
       customer: identifiedCustomer,
       customerOrders,
       allOrders,
-      emailToCheck: email,
+      emailToCheck: cleanEmail,
+      applyLoyaltyCoupon,
+      loyaltyCouponCode: activeCouponCodeToUse,
     });
 
-    const existingByEmail = storageService.findCustomerByEmail(email);
+    const existingByEmail = storageService.findCustomerByEmail(cleanEmail);
     const baseCustomer: CustomerProfile = existingByEmail
       ? {
           ...existingByEmail,
-          name: name.trim(),
-          phone: phone.trim(),
+          name: cleanName,
+          phone: cleanPhone,
           savedForFuture: saveForFuture,
           addresses: existingByEmail.addresses.some(
             (a) =>
@@ -260,17 +526,17 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   ...a,
                   isDefault: false,
                 })),
-                currentAddress,
+                { ...currentAddress, state: normalizedUf },
               ],
         }
       : {
           id: `cust-${Date.now()}`,
-          name: name.trim(),
-          email: email.trim(),
-          phone: phone.trim(),
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone,
           savedForFuture: saveForFuture,
           hasUsedFirstPurchasePromo: false,
-          addresses: [currentAddress],
+          addresses: [{ ...currentAddress, state: normalizedUf }],
           createdAt: new Date().toISOString(),
         };
 
@@ -297,7 +563,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         email: savedCustomer.email,
         phone: savedCustomer.phone,
       },
-      shippingAddress: currentAddress,
+      shippingAddress: { ...currentAddress, state: normalizedUf },
       items,
       pricing: {
         subtotal: finalPricing.subtotal,
@@ -305,6 +571,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         shippingFee: finalPricing.shippingFee,
         total: finalPricing.total,
         firstPurchasePromoApplied: finalPricing.isEligible,
+        ...(finalPricing.loyaltyCouponApplied
+          ? {
+              loyaltyCouponApplied: true,
+              loyaltyCouponCode: finalPricing.loyaltyCouponCode,
+              loyaltyDiscountAmount: finalPricing.discountAmount,
+            }
+          : {}),
       },
       payment: {
         method: paymentMethod,
@@ -322,10 +595,32 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       createdAt: nowIso,
     });
 
-    const finalCustomer =
-      storageService.markFirstPurchasePromoUsed(savedCustomer.id) ??
-      savedCustomer;
+    const updatedOrdersForCustomer = storageService.getOrdersByCustomer(
+      savedCustomer.id
+    );
+    const updatedLoyalty = reconcileLoyaltyState({
+      customerId: savedCustomer.id,
+      currentState: savedCustomer.loyalty,
+      orders: updatedOrdersForCustomer.map((o) => ({
+        id: o.id,
+        code: o.code,
+        createdAt: o.createdAt,
+        orderStatus: o.orderStatus,
+        paymentStatus: o.payment.status,
+        pricingTotal: o.pricing.total,
+        itemsCount: Math.max(1, o.items.length),
+        loyaltyCouponCode: o.pricing.loyaltyCouponCode,
+      })),
+      nowIso,
+    });
 
+    const finalCustomer = storageService.upsertCustomer({
+      ...savedCustomer,
+      hasUsedFirstPurchasePromo: true,
+      loyalty: updatedLoyalty,
+    });
+
+    idempotencyKeyRef.current = makeIdempotencyKey();
     onOrderConfirmed(newOrder, finalCustomer);
   };
 
@@ -406,6 +701,12 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                       type="email"
                       value={loginEmail}
                       onChange={(e) => setLoginEmail(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleLoginSubmit(e);
+                        }
+                      }}
                       placeholder="cliente@exemplo.com"
                       className="flex-1 rounded-xl border border-[#DBD6BE] bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                     />
@@ -485,6 +786,12 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     2. Endereço de entrega
                   </h2>
                 </div>
+                {cepLookupState === 'loading' && (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#536895]">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Consultando CEP...</span>
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-6 gap-4">
@@ -492,14 +799,24 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
                     CEP *
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={cep}
-                    onChange={(e) => setCep(e.target.value)}
-                    placeholder="01310-100"
-                    className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm font-mono focus:outline-none focus:border-[#536895]"
-                  />
+                  <div className="relative">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      required
+                      maxLength={9}
+                      value={cep}
+                      onChange={(e) => handleCepChange(e.target.value)}
+                      placeholder="00000-000"
+                      className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 pr-8 text-sm font-mono focus:outline-none focus:border-[#536895]"
+                    />
+                    {cepLookupState === 'loading' && (
+                      <Loader2
+                        aria-hidden="true"
+                        className="w-4 h-4 text-[#536895] animate-spin absolute right-3 top-1/2 -translate-y-1/2"
+                      />
+                    )}
+                  </div>
                 </div>
                 <div className="sm:col-span-4">
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
@@ -515,22 +832,38 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   />
                 </div>
 
+                {cepFeedback && (
+                  <div className="sm:col-span-6 -mt-1">
+                    <p
+                      role={cepLookupState === 'not_found' ? 'alert' : undefined}
+                      className={`text-xs ${
+                        cepLookupState === 'not_found'
+                          ? 'text-red-700'
+                          : 'text-[#5A606B]'
+                      }`}
+                    >
+                      {cepFeedback}
+                    </p>
+                  </div>
+                )}
+
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
                     Número *
                   </label>
                   <input
+                    ref={numberInputRef}
                     type="text"
                     required
                     value={number}
                     onChange={(e) => setNumber(e.target.value)}
-                    placeholder="1000"
+                    placeholder="Ex: 1000"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
-                    Complemento
+                    Complemento (opcional)
                   </label>
                   <input
                     type="text"
@@ -540,6 +873,19 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-[#5A606B] mb-1">
+                    Ponto de referência (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={reference}
+                    onChange={(e) => setReference(e.target.value)}
+                    placeholder="Próximo à praça"
+                    className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
+                  />
+                </div>
+
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
                     Bairro *
@@ -553,8 +899,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
                 </div>
-
-                <div className="sm:col-span-4">
+                <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
                     Cidade *
                   </label>
@@ -707,47 +1052,86 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
             {/* Itens */}
             <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
-              {items.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center gap-3 pb-3 border-b border-[#F2EFE4]"
-                >
-                  <img
-                    src={item.previewDataUrl}
-                    alt={`Ecobag ${item.configuration.size}`}
-                    className="w-14 h-14 rounded-lg bg-[#F2EFE4] object-contain p-1 shrink-0"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-[#181A1F] truncate">
-                      {BAG_SIZES[item.configuration.size].name}
-                    </p>
-                    <p className="text-[11px] text-[#5A606B]">
-                      Qtd: {item.quantity} × {formatBRL(item.unitPrice)}
-                    </p>
+              {items.map((item) => {
+                const sizeSpec =
+                  BAG_SIZES[item.configuration?.size] ?? BAG_SIZES.M;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-3 pb-3 border-b border-[#F2EFE4]"
+                  >
+                    {item.previewDataUrl ? (
+                      <img
+                        src={item.previewDataUrl}
+                        alt={`Ecobag ${sizeSpec.name}`}
+                        className="w-14 h-14 rounded-lg bg-[#F2EFE4] object-contain p-1 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-14 h-14 rounded-lg bg-[#F2EFE4] flex items-center justify-center shrink-0">
+                        <ShoppingBag className="w-5 h-5 text-[#536895]" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-[#181A1F] truncate">
+                        {sizeSpec.name}
+                      </p>
+                      <p className="text-[11px] text-[#5A606B]">
+                        Qtd: {item.quantity} × {formatBRL(item.unitPrice)}
+                      </p>
+                    </div>
+                    <span className="text-xs font-semibold font-mono tabular-nums">
+                      {formatBRL(item.unitPrice * item.quantity)}
+                    </span>
                   </div>
-                  <span className="text-xs font-semibold font-mono tabular-nums">
-                    {formatBRL(item.unitPrice * item.quantity)}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
-            {/* Promoção de Primeira Compra */}
-            {pricing.isEligible ? (
-              <div className="rounded-xl bg-[#536895]/8 border border-[#536895]/25 p-4 space-y-1.5">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
-                  <Gift className="w-4 h-4 shrink-0" />
-                  <span>Sua primeira compra tem vantagens!</span>
+            {/* Cartão Fidelidade — Cupom de 20% disponível */}
+            {availableLoyaltyCoupon && (
+              <div className="rounded-xl border border-[#536895]/30 bg-[#FAF8F4] p-4 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
+                    <Award className="w-4 h-4 shrink-0" />
+                    <span>Cartão Fidelidade · Cupom de 20% liberado</span>
+                  </div>
                 </div>
-                <ul className="text-xs text-[#181A1F] space-y-1 pl-6 list-disc">
-                  <li>Desconto de 5% aplicado.</li>
-                </ul>
-              </div>
-            ) : (
-              <div className="rounded-xl bg-[#F2EFE4] p-3 text-xs text-[#5A606B]">
-                {pricing.reason}
+                <p className="text-xs text-[#5A606B]">
+                  Você completou 3 compras e desbloqueou o cupom{' '}
+                  <strong className="font-mono text-[#181A1F]">
+                    {availableLoyaltyCoupon.code}
+                  </strong>{' '}
+                  (uso único).
+                </p>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#181A1F] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={applyLoyaltyCoupon}
+                    onChange={(e) => setApplyLoyaltyCoupon(e.target.checked)}
+                    className="rounded accent-[#536895]"
+                  />
+                  <span>Aplicar cupom de 20% neste pedido</span>
+                </label>
               </div>
             )}
+
+            {/* Promoção de Primeira Compra (preservada intacta) */}
+            {!pricing.loyaltyCouponApplied &&
+              (pricing.isEligible ? (
+                <div className="rounded-xl bg-[#536895]/8 border border-[#536895]/25 p-4 space-y-1.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
+                    <Gift className="w-4 h-4 shrink-0" />
+                    <span>Sua primeira compra tem vantagens!</span>
+                  </div>
+                  <ul className="text-xs text-[#181A1F] space-y-1 pl-6 list-disc">
+                    <li>Desconto de 5% aplicado.</li>
+                  </ul>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#F2EFE4] p-3 text-xs text-[#5A606B]">
+                  {pricing.reason}
+                </div>
+              ))}
 
             {/* 1. Subtotal, 2. Desconto, 3. Total final */}
             <div className="space-y-2.5 text-sm pt-1">
@@ -761,7 +1145,11 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               </div>
 
               <div className="flex justify-between">
-                <span className="text-[#5A606B]">2. Desconto de 5%</span>
+                <span className="text-[#5A606B]">
+                  {pricing.loyaltyCouponApplied
+                    ? `2. Cupom fidelidade (-20%)`
+                    : '2. Desconto de 5%'}
+                </span>
                 <span
                   className={`font-mono font-semibold tabular-nums ${
                     pricing.discountAmount > 0
@@ -786,7 +1174,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
             </div>
 
             {formError && (
-              <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700">
+              <div
+                role="alert"
+                className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700"
+              >
                 {formError}
               </div>
             )}
@@ -798,9 +1189,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
             >
               <CheckCircle2 className="w-4 h-4" />
               <span>
-                {isSubmitting
-                  ? 'Confirmando pedido...'
-                  : 'Confirmar pedido'}
+                {isSubmitting ? 'Confirmando pedido...' : 'Confirmar pedido'}
               </span>
             </button>
           </aside>

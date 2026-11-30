@@ -152,10 +152,73 @@ export interface Address {
   street: string;
   number: string;
   complement?: string;
+  reference?: string;
   neighborhood: string;
   city: string;
   state: string;
   isDefault: boolean;
+}
+
+export interface LoyaltyStamp {
+  stampNumber: 1 | 2 | 3;
+  orderId: string;
+  orderCode: string;
+  stampedAt: string;
+  orderTotal: number;
+  cardId: string;
+}
+
+export interface LoyaltyCoupon {
+  code: string;
+  cardId: string;
+  cycleNumber: number;
+  discountRate: number;
+  status: 'available' | 'used';
+  issuedAt: string;
+  usedAt?: string;
+  usedOrderId?: string;
+  usedOrderCode?: string;
+}
+
+export interface LoyaltyCardRecord {
+  cardId: string;
+  cycleNumber: number;
+  stampsTarget: 3;
+  stamps: LoyaltyStamp[];
+  status: 'em_andamento' | 'completo' | 'resgatado';
+  createdAt: string;
+  completedAt?: string;
+  redeemedAt?: string;
+  couponCode?: string;
+}
+
+export interface LoyaltyState {
+  customerId: string;
+  activeCard: LoyaltyCardRecord;
+  completedCards: LoyaltyCardRecord[];
+  coupons: LoyaltyCoupon[];
+  availableCoupon: LoyaltyCoupon | null;
+  totalValidOrders: number;
+  stampedOrderIds: string[];
+  redeemedOrderIds: string[];
+  updatedAt: string;
+}
+
+export interface ErpLoyaltySyncInfo {
+  customerId: string;
+  cardId: string;
+  cycleNumber: number;
+  stampsCount: number;
+  stampsTarget: 3;
+  cardStatus: LoyaltyCardRecord['status'];
+  stampedOrders: Array<{
+    orderId: string;
+    orderCode: string;
+    stampedAt: string;
+  }>;
+  coupons: LoyaltyCoupon[];
+  couponAppliedInThisOrder?: string;
+  discountAppliedInThisOrder?: number;
 }
 
 export interface CustomerProfile {
@@ -166,6 +229,7 @@ export interface CustomerProfile {
   savedForFuture: boolean;
   hasUsedFirstPurchasePromo: boolean;
   addresses: Address[];
+  loyalty?: LoyaltyState;
   createdAt: string;
 }
 
@@ -179,6 +243,8 @@ export interface PromotionCalculation {
   freeShippingApplied: boolean;
   total: number;
   reason: string;
+  loyaltyCouponApplied?: boolean;
+  loyaltyCouponCode?: string;
 }
 
 export type ErpOrderStatusCode =
@@ -293,7 +359,11 @@ export interface Order {
     shippingFee: number;
     total: number;
     firstPurchasePromoApplied: boolean;
+    loyaltyCouponApplied?: boolean;
+    loyaltyCouponCode?: string;
+    loyaltyDiscountAmount?: number;
   };
+  orderStatus?: string;
   payment: OrderPaymentInfo;
   currentStepIndex: number; // 0..12 across the 13 ERP/WMS stages
   erpStatusCode?: ErpOrderStatusCode;
@@ -368,6 +438,9 @@ export interface ErpOrderPayload {
     shippingFee: number;
     finalTotal: number;
     firstPurchasePromoUsed: boolean;
+    loyaltyCouponCode?: string;
+    loyaltyDiscountAmount?: number;
   };
   payment: OrderPaymentInfo;
+  loyalty?: ErpLoyaltySyncInfo;
 }

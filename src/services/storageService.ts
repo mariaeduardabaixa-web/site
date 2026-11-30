@@ -175,10 +175,11 @@ export const storageService = {
       updated = {
         ...customers[idx],
         ...profile,
-        id: customers[idx].id,
+        id: profile.id || customers[idx].id,
         hasUsedFirstPurchasePromo:
           customers[idx].hasUsedFirstPurchasePromo ||
           profile.hasUsedFirstPurchasePromo,
+        loyalty: profile.loyalty ?? customers[idx].loyalty,
       };
       customers[idx] = updated;
     } else {

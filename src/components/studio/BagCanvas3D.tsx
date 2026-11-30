@@ -147,7 +147,31 @@ export const BagCanvas3D = forwardRef<BagCanvas3DHandle, BagCanvas3DProps>(
         api.setPreset(preset, true);
         api.controls.update();
         api.renderer.render(api.scene, api.camera);
-        const dataUrl = api.renderer.domElement.toDataURL('image/png');
+
+        let dataUrl = '';
+        try {
+          const src = api.renderer.domElement;
+          const srcW = src.width || src.clientWidth || 720;
+          const srcH = src.height || src.clientHeight || 720;
+          const maxDim = 720;
+          const scale = Math.min(1, maxDim / Math.max(srcW, srcH, 1));
+          const outW = Math.max(120, Math.round(srcW * scale));
+          const outH = Math.max(120, Math.round(srcH * scale));
+          const tempCanvas = document.createElement('canvas');
+          tempCanvas.width = outW;
+          tempCanvas.height = outH;
+          const ctx = tempCanvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#FAF9F5';
+            ctx.fillRect(0, 0, outW, outH);
+            ctx.drawImage(src, 0, 0, outW, outH);
+            dataUrl = tempCanvas.toDataURL('image/jpeg', 0.86);
+          } else {
+            dataUrl = src.toDataURL('image/jpeg', 0.84);
+          }
+        } catch {
+          dataUrl = '';
+        }
 
         api.camera.position.copy(prevPos);
         api.controls.target.copy(prevTarget);

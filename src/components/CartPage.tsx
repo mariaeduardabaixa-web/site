@@ -2,6 +2,7 @@ import React from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Award,
   Edit3,
   Gift,
   Minus,
@@ -141,7 +142,7 @@ export const CartPage: React.FC<CartPageProps> = ({
             {/* Lista de itens */}
             <div className="lg:col-span-8 space-y-4">
               {items.map((item) => {
-                const sizeSpec = BAG_SIZES[item.configuration.size];
+                const sizeSpec = BAG_SIZES[item.configuration?.size] ?? BAG_SIZES.M;
                 const itemSubtotal = item.unitPrice * item.quantity;
                 const notes = summarizeCustomizations(item);
 
@@ -247,6 +248,22 @@ export const CartPage: React.FC<CartPageProps> = ({
 
             {/* Resumo e Promoção de Primeira Compra */}
             <aside className="lg:col-span-4 rounded-2xl bg-white border border-[#E5E2D8] p-6 space-y-5 sticky top-6">
+              {customer?.loyalty?.availableCoupon && (
+                <div className="rounded-xl bg-[#536895]/8 border border-[#536895]/30 p-4 space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
+                    <Award className="w-4 h-4 shrink-0" />
+                    <span>Cupom Fidelidade de 20% disponível!</span>
+                  </div>
+                  <p className="text-xs text-[#181A1F]">
+                    Código{' '}
+                    <strong className="font-mono">
+                      {customer.loyalty.availableCoupon.code}
+                    </strong>{' '}
+                    pronto para aplicar na próxima etapa.
+                  </p>
+                </div>
+              )}
+
               {pricing.isEligible ? (
                 <div className="rounded-xl bg-[#536895]/8 border border-[#536895]/25 p-4 space-y-1.5">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">

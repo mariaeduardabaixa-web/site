@@ -3,8 +3,12 @@ export type NocoTableKey =
   | 'enderecos'
   | 'produtos'
   | 'pedidos'
+  | 'itensPedido'
   | 'personalizacoes'
-  | 'pagamentos';
+  | 'pagamentos'
+  | 'cartaoFidelidade'
+  | 'cupons'
+  | 'ocorrencias';
 
 export interface NocoColumnMeta {
   id: string;
@@ -38,7 +42,10 @@ export interface NocoConfigStatus {
   baseIdPresent: boolean;
 }
 
-const ENV_TABLE_MAP: Record<NocoTableKey, string> = {
+const CORE_ENV_TABLE_MAP: Record<
+  'clientes' | 'enderecos' | 'produtos' | 'pedidos' | 'personalizacoes' | 'pagamentos',
+  string
+> = {
   clientes: 'NOCODB_TABLE_CLIENTES',
   enderecos: 'NOCODB_TABLE_ENDERECOS',
   produtos: 'NOCODB_TABLE_PRODUTOS',
@@ -47,11 +54,19 @@ const ENV_TABLE_MAP: Record<NocoTableKey, string> = {
   pagamentos: 'NOCODB_TABLE_PAGAMENTOS',
 };
 
+const EXTENDED_ENV_TABLE_MAP: Record<NocoTableKey, string> = {
+  ...CORE_ENV_TABLE_MAP,
+  itensPedido: 'NOCODB_TABLE_ITENS_PEDIDO',
+  cartaoFidelidade: 'NOCODB_TABLE_CARTAO_FIDELIDADE',
+  cupons: 'NOCODB_TABLE_CUPONS',
+  ocorrencias: 'NOCODB_TABLE_OCORRENCIAS',
+};
+
 const REQUIRED_ENV_VARS = [
   'NOCODB_BASE_URL',
   'NOCODB_BASE_ID',
   'NOCODB_API_TOKEN',
-  ...Object.values(ENV_TABLE_MAP),
+  ...Object.values(CORE_ENV_TABLE_MAP),
 ];
 
 const READONLY_UIDTS = new Set([
@@ -263,8 +278,12 @@ const SEMANTIC_TABLE_NAME_FALLBACKS: Record<NocoTableKey, string[]> = {
   enderecos: ['enderecos', 'endereco'],
   produtos: ['produtos', 'produto'],
   pedidos: ['pedidosclientes', 'pedidos', 'pedido'],
+  itensPedido: ['itenspedido', 'itenspedidos', 'itempedido'],
   personalizacoes: ['personalizacoes', 'personalizacao'],
   pagamentos: ['pagamentos', 'pagamento'],
+  cartaoFidelidade: ['cartaofidelidade', 'cartaofidelidades', 'fidelidade'],
+  cupons: ['cupons', 'cupom'],
+  ocorrencias: ['ocorrencias', 'ocorrencia'],
 };
 
 export async function resolveTableId(tableKey: NocoTableKey): Promise<string> {
@@ -275,11 +294,11 @@ export async function resolveTableId(tableKey: NocoTableKey): Promise<string> {
   const cached = resolvedTableIdCache.get(tableKey);
   if (cached) return cached;
 
-  const envName = ENV_TABLE_MAP[tableKey];
-  const rawValue = String(process.env[envName]).trim();
+  const envName = EXTENDED_ENV_TABLE_MAP[tableKey];
+  const rawValue = String(process.env[envName] ?? '').trim();
 
   // Standard NocoDB table ID starts with m...
-  if (/^m[a-z0-9]{6,}$/i.test(rawValue)) {
+  if (rawValue && /^m[a-z0-9]{6,}$/i.test(rawValue)) {
     resolvedTableIdCache.set(tableKey, rawValue);
     return rawValue;
   }
@@ -287,20 +306,22 @@ export async function resolveTableId(tableKey: NocoTableKey): Promise<string> {
   try {
     const tables = await listBaseTables();
 
-    // 1. Direct table ID or title match
-    const normRaw = normalizeColKey(rawValue);
-    const directTableMatch = tables.find(
-      (t) =>
-        t.id === rawValue ||
-        normalizeColKey(t.title) === normRaw ||
-        normalizeColKey(t.table_name) === normRaw
-    );
-    if (directTableMatch) {
-      resolvedTableIdCache.set(tableKey, directTableMatch.id);
-      return directTableMatch.id;
+    if (rawValue) {
+      // 1. Direct table ID or title match
+      const normRaw = normalizeColKey(rawValue);
+      const directTableMatch = tables.find(
+        (t) =>
+          t.id === rawValue ||
+          normalizeColKey(t.title) === normRaw ||
+          normalizeColKey(t.table_name) === normRaw
+      );
+      if (directTableMatch) {
+        resolvedTableIdCache.set(tableKey, directTableMatch.id);
+        return directTableMatch.id;
+      }
     }
 
-    // 2. Semantic table-title match BEFORE iterating views (zero extra requests when matched!)
+    // 2. Semantic table-title match BEFORE iterating views
     const semanticNames = SEMANTIC_TABLE_NAME_FALLBACKS[tableKey];
     const semanticMatch = tables.find((t) => {
       const nt = normalizeColKey(t.title);
@@ -309,7 +330,7 @@ export async function resolveTableId(tableKey: NocoTableKey): Promise<string> {
     });
 
     // 3. If a View ID (vw...) was supplied, verify via shared single-flight view map
-    if (/^vw[a-z0-9]{6,}$/i.test(rawValue)) {
+    if (rawValue && /^vw[a-z0-9]{6,}$/i.test(rawValue)) {
       const viewMap = await getViewToTableMap();
       const ownerTableId = viewMap.get(rawValue);
       if (ownerTableId) {
@@ -324,6 +345,13 @@ export async function resolveTableId(tableKey: NocoTableKey): Promise<string> {
     }
   } catch {
     // Fallback to rawValue if base metadata listing fails
+  }
+
+  if (!rawValue) {
+    throw new NocoApiError(
+      `Tabela "${tableKey}" não encontrada na base do NocoDB e variável ${envName} não definida.`,
+      500
+    );
   }
 
   return rawValue;
@@ -414,9 +442,16 @@ async function nocoRequest<T>(
       headers.set('Content-Type', 'application/json');
     }
 
+    const signal =
+      init.signal ??
+      (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+        ? AbortSignal.timeout(25_000)
+        : undefined);
+
     return fetch(targetUrl, {
       ...init,
       headers,
+      signal,
     });
   });
 
@@ -1091,6 +1126,86 @@ export async function uploadJsonAttachment(
   return items;
 }
 
+export async function uploadDataUrlAttachment(
+  fileNameBase: string,
+  dataUrl: string,
+  folderPath = 'inside-ecobag/imagens'
+): Promise<NocoAttachmentItem[]> {
+  const match = dataUrl.match(/^data:([^;,]+)((?:;[^,]+)*),(.*)$/s);
+  if (!match) {
+    throw new NocoApiError('Formato de imagem inválido para anexo.', 400);
+  }
+
+  const rawMime = match[1].trim().toLowerCase();
+  const metaParams = match[2].toLowerCase();
+  const payload = match[3] ?? '';
+
+  const allowedMimeToExt: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/svg+xml': 'svg',
+  };
+  const ext = allowedMimeToExt[rawMime];
+  if (!ext) {
+    throw new NocoApiError(
+      `Tipo de imagem não suportado para anexo (${rawMime}).`,
+      400
+    );
+  }
+
+  const bytes = metaParams.includes(';base64')
+    ? Buffer.from(payload, 'base64')
+    : Buffer.from(decodeURIComponent(payload), 'utf8');
+
+  if (bytes.length === 0) {
+    throw new NocoApiError('Arquivo de imagem vazio.', 400);
+  }
+  if (bytes.length > 8 * 1024 * 1024) {
+    throw new NocoApiError(
+      'A imagem enviada excede o limite de 8 MB por arquivo.',
+      413
+    );
+  }
+
+  const cleanBase =
+    fileNameBase.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.+$/, '').slice(0, 100) ||
+    'imagem';
+  const finalName = cleanBase.toLowerCase().endsWith(`.${ext}`)
+    ? cleanBase
+    : `${cleanBase}.${ext}`;
+
+  const form = new FormData();
+  const blob = new Blob([bytes], { type: rawMime === 'image/jpg' ? 'image/jpeg' : rawMime });
+  form.append('file', blob, finalName);
+
+  const res = await nocoRequest<NocoAttachmentItem[] | NocoAttachmentItem>(
+    `/api/v2/storage/upload?path=${encodeURIComponent(folderPath)}`,
+    {
+      method: 'POST',
+      body: form,
+    },
+    0,
+    false
+  );
+
+  const items = Array.isArray(res)
+    ? res
+    : res && typeof res === 'object'
+      ? [res]
+      : [];
+
+  if (items.length === 0) {
+    throw new NocoApiError(
+      'O NocoDB não retornou metadados da imagem enviada.',
+      502
+    );
+  }
+
+  return items;
+}
+
 function isPrivateOrLocalHostname(hostname: string): boolean {
   const h = hostname.toLowerCase();
   if (
@@ -1223,14 +1338,25 @@ export async function downloadAttachmentJson<T = unknown>(
 export async function inspectAllTables(): Promise<{
   configured: boolean;
   missingVars: string[];
+  missingOptionalVars: string[];
+  baseTables: Array<{ id: string; title: string; table_name: string }>;
   tables: Record<
     NocoTableKey,
     {
       ok: boolean;
       tableId?: string;
       title?: string;
+      envVar?: string;
+      resolvedFrom?: 'env' | 'base_autodiscovery';
       columnsCount?: number;
-      columns?: Array<{ title: string; columnName: string | null; type: string; pk: boolean }>;
+      columns?: Array<{
+        title: string;
+        columnName: string | null;
+        type: string;
+        pk: boolean;
+        relatedTableId?: string;
+        options?: string[];
+      }>;
       error?: string;
     }
   >;
@@ -1241,9 +1367,19 @@ export async function inspectAllTables(): Promise<{
     'enderecos',
     'produtos',
     'pedidos',
+    'itensPedido',
     'personalizacoes',
     'pagamentos',
+    'cartaoFidelidade',
+    'cupons',
+    'ocorrencias',
   ];
+
+  const missingOptionalVars = (
+    ['itensPedido', 'cartaoFidelidade', 'cupons', 'ocorrencias'] as NocoTableKey[]
+  )
+    .map((k) => EXTENDED_ENV_TABLE_MAP[k])
+    .filter((envVar) => !process.env[envVar] || !String(process.env[envVar]).trim());
 
   const tables = {} as Record<
     NocoTableKey,
@@ -1251,8 +1387,17 @@ export async function inspectAllTables(): Promise<{
       ok: boolean;
       tableId?: string;
       title?: string;
+      envVar?: string;
+      resolvedFrom?: 'env' | 'base_autodiscovery';
       columnsCount?: number;
-      columns?: Array<{ title: string; columnName: string | null; type: string; pk: boolean }>;
+      columns?: Array<{
+        title: string;
+        columnName: string | null;
+        type: string;
+        pk: boolean;
+        relatedTableId?: string;
+        options?: string[];
+      }>;
       error?: string;
     }
   >;
@@ -1261,29 +1406,39 @@ export async function inspectAllTables(): Promise<{
     for (const k of keys) {
       tables[k] = {
         ok: false,
-        error: `Variável ${ENV_TABLE_MAP[k]} ou credenciais NocoDB não configuradas.`,
+        envVar: EXTENDED_ENV_TABLE_MAP[k],
+        error: `Variável ${EXTENDED_ENV_TABLE_MAP[k]} ou credenciais NocoDB não configuradas.`,
       };
     }
     return {
       configured: false,
       missingVars: status.missingVars,
+      missingOptionalVars,
+      baseTables: [] as Array<{ id: string; title: string; table_name: string }>,
       tables,
     };
   }
 
   for (const key of keys) {
+    const envVar = EXTENDED_ENV_TABLE_MAP[key];
+    const hasEnv = Boolean(process.env[envVar] && String(process.env[envVar]).trim());
     try {
       const meta = await getTableMeta(key, false);
       tables[key] = {
         ok: true,
         tableId: meta.id,
         title: meta.title,
+        envVar,
+        resolvedFrom: hasEnv ? 'env' : 'base_autodiscovery',
         columnsCount: meta.columns.length,
         columns: meta.columns.map((c) => ({
           title: c.title,
           columnName: c.column_name,
           type: c.uidt,
           pk: Boolean(c.pk),
+          ...(c.colOptions?.fk_related_model_id
+            ? { relatedTableId: c.colOptions.fk_related_model_id }
+            : {}),
           ...(Array.isArray(c.colOptions?.options) && c.colOptions.options.length > 0
             ? {
                 options: c.colOptions.options
@@ -1296,15 +1451,25 @@ export async function inspectAllTables(): Promise<{
     } catch (err) {
       tables[key] = {
         ok: false,
+        envVar,
         error: err instanceof Error ? err.message : 'Falha ao ler tabela',
       };
     }
-    await sleep(120);
+    await sleep(100);
+  }
+
+  let baseTables: Array<{ id: string; title: string; table_name: string }> = [];
+  try {
+    baseTables = await listBaseTables();
+  } catch {
+    baseTables = [];
   }
 
   return {
     configured: true,
     missingVars: [],
+    missingOptionalVars,
+    baseTables,
     tables,
   };
 }

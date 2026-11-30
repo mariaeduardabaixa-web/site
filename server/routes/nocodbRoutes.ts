@@ -17,12 +17,23 @@ import {
   NocoApiError,
   NocoAttachmentItem,
   NocoNotConfiguredError,
+  NocoTableKey,
   NocoTableMeta,
   readField,
   tryLinkRecords,
   updateRecord,
+  uploadDataUrlAttachment,
   uploadJsonAttachment,
 } from '../nocodbClient';
+import {
+  buildErpLoyaltySyncInfo,
+  LoyaltyOrderCandidate,
+  parseLoyaltyLedgerFromObservacoes,
+  reconcileLoyaltyState,
+  serializeLoyaltyToObservacoes,
+  validateLoyaltyCouponForCustomer,
+} from '../../src/services/loyaltyService';
+import type { LoyaltyState } from '../../src/types';
 
 export const nocodbRouter = Router();
 
@@ -152,6 +163,24 @@ const ORDER_TIMELINE_STEPS = [
 
 const PROMO_MARKER = '[IE_PROMO_1A_COMPRA_USADA]';
 const DEFAULT_ADDR_MARKER = '[PADRAO]';
+const VALID_BRAZILIAN_UFS = new Set([
+  'AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO',
+  'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI',
+  'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
+]);
+
+async function linkRecordsWithRetry(params: {
+  sourceTable: NocoTableKey;
+  sourceRecordId: string;
+  targetTable: NocoTableKey;
+  targetRecordId: string;
+  linkAliasHints?: string[];
+}): Promise<boolean> {
+  const first = await tryLinkRecords(params);
+  if (first) return true;
+  await new Promise((r) => setTimeout(r, 250));
+  return tryLinkRecords(params);
+}
 
 function sanitizeString(value: unknown, maxLen = 240): string {
   if (typeof value !== 'string') return '';
@@ -239,14 +268,31 @@ function buildTimeline(activeStepIndex: number, createdAtIso: string) {
   }));
 }
 
+function encodeAddressReferenceField(
+  reference?: string,
+  isDefault?: boolean
+): string | undefined {
+  const cleanRef = sanitizeString(reference, 180);
+  if (cleanRef && isDefault) {
+    return `${cleanRef} ${DEFAULT_ADDR_MARKER}`;
+  }
+  if (cleanRef) return cleanRef;
+  if (isDefault) return DEFAULT_ADDR_MARKER;
+  return undefined;
+}
+
 function mapAddressRow(
   row: Record<string, unknown>,
   meta: NocoTableMeta
 ) {
-  const referencia = String(
+  const referenciaRaw = String(
     readField(row, meta, ['referencia', 'observacoes']) ?? ''
   );
-  const isDefaultByMarker = referencia.includes(DEFAULT_ADDR_MARKER);
+  const isDefaultByMarker = referenciaRaw.includes(DEFAULT_ADDR_MARKER);
+  const cleanReference = sanitizeString(
+    referenciaRaw.replace(DEFAULT_ADDR_MARKER, ''),
+    180
+  );
   return {
     id: getRecordPk(row, meta) || `addr-${Date.now()}`,
     label:
@@ -280,6 +326,7 @@ function mapAddressRow(
       String(readField(row, meta, ['complemento', 'complement']) ?? ''),
       120
     ),
+    ...(cleanReference ? { reference: cleanReference } : {}),
     neighborhood: sanitizeString(
       String(readField(row, meta, ['bairro', 'neighborhood']) ?? ''),
       120
@@ -305,7 +352,8 @@ function mapCustomerRow(
   row: Record<string, unknown>,
   meta: NocoTableMeta,
   addresses: ReturnType<typeof mapAddressRow>[],
-  hasPriorOrders: boolean
+  hasPriorOrders: boolean,
+  loyaltyOverride?: LoyaltyState
 ) {
   const id = getRecordPk(row, meta);
   const obs = String(readField(row, meta, ['observacoes', 'obs']) ?? '');
@@ -319,6 +367,8 @@ function mapCustomerRow(
     ]),
     false
   );
+  const loyalty =
+    loyaltyOverride ?? parseLoyaltyLedgerFromObservacoes(obs, id);
 
   return {
     id,
@@ -343,6 +393,7 @@ function mapCustomerRow(
     savedForFuture: true,
     hasUsedFirstPurchasePromo: promoByMarker || promoByBool || hasPriorOrders,
     addresses,
+    loyalty,
     createdAt:
       sanitizeString(
         String(
@@ -352,6 +403,454 @@ function mapCustomerRow(
         60
       ) || new Date().toISOString(),
   };
+}
+
+function toLoyaltyCandidatesFromHydrated(
+  orders: Array<{
+    id: string;
+    code: string;
+    createdAt: string;
+    orderStatus?: string;
+    payment?: { status?: string };
+    paymentStatusNoco?: string;
+    pricing: { total: number; loyaltyCouponCode?: string };
+    items: unknown[];
+  }>
+): LoyaltyOrderCandidate[] {
+  return orders.map((o) => ({
+    id: o.id,
+    code: o.code,
+    createdAt: o.createdAt,
+    orderStatus: o.orderStatus,
+    paymentStatus: o.paymentStatusNoco || o.payment?.status || 'Aprovado',
+    pricingTotal: o.pricing.total,
+    itemsCount: Math.max(1, o.items.length),
+    loyaltyCouponCode: o.pricing.loyaltyCouponCode,
+  }));
+}
+
+async function syncLoyaltyTablesInNocoDB(params: {
+  customerId: string;
+  customerName: string;
+  loyalty: LoyaltyState;
+  redeemedOrderId?: string;
+  redeemedCouponCode?: string;
+  strict?: boolean;
+}): Promise<{
+  nocoCouponIdsByCode: Map<string, string>;
+}> {
+  const {
+    customerId,
+    customerName,
+    loyalty,
+    redeemedOrderId,
+    redeemedCouponCode,
+    strict = false,
+  } = params;
+  const nocoCouponIdsByCode = new Map<string, string>();
+  if (!customerId) return { nocoCouponIdsByCode };
+
+  const cardsMeta = await getTableMeta('cartaoFidelidade');
+  const cuponsMeta = await getTableMeta('cupons');
+
+  const [existingCards, existingCupons] = await Promise.all([
+    fetchFullLinkedRecords({
+      sourceTable: 'clientes',
+      sourceRecordId: customerId,
+      targetTable: 'cartaoFidelidade',
+      linkAliasHints: ['cartaofidelidades', 'cartaofidelidade'],
+    }),
+    fetchFullLinkedRecords({
+      sourceTable: 'clientes',
+      sourceRecordId: customerId,
+      targetTable: 'cupons',
+      linkAliasHints: ['cupons', 'cupom'],
+    }),
+  ]);
+
+  const allCards = [...loyalty.completedCards, loyalty.activeCard];
+  const nocoCardPkByCardId = new Map<string, string>();
+
+  for (const card of allCards) {
+    const matchedCard = existingCards.find((row) => {
+      const title = String(readField(row, cardsMeta, ['title']) ?? '');
+      const rowCoupon = String(
+        readField(row, cardsMeta, ['cupomgerado']) ?? ''
+      ).trim();
+      return (
+        title.startsWith(card.cardId) ||
+        (Boolean(card.couponCode) && rowCoupon === card.couponCode)
+      );
+    });
+
+    const nocoStatus =
+      card.status === 'resgatado'
+        ? 'Benefício utilizado'
+        : card.status === 'completo'
+          ? 'completo'
+          : 'Em andamento';
+    const expectedTitle = `${card.cardId} · ${customerName}`.slice(0, 240);
+    const validCount = card.stamps.length;
+    const isAvailable = card.status === 'completo';
+    const isUsed = card.status === 'resgatado';
+    const completedDate = card.completedAt
+      ? card.completedAt.slice(0, 10)
+      : undefined;
+    const generatedCoupon = card.couponCode ?? '';
+
+    if (matchedCard) {
+      const cardPk = getRecordPk(matchedCard, cardsMeta);
+      if (cardPk) {
+        nocoCardPkByCardId.set(card.cardId, cardPk);
+        const curValid = parseNumberCell(
+          readField(matchedCard, cardsMeta, ['comprasvalidas']),
+          -1
+        );
+        const curFilled = parseNumberCell(
+          readField(matchedCard, cardsMeta, ['espacopreenchido']),
+          -1
+        );
+        const curAvail = parseBooleanCell(
+          readField(matchedCard, cardsMeta, ['beneficiodisponivel']),
+          false
+        );
+        const curUsed = parseBooleanCell(
+          readField(matchedCard, cardsMeta, ['beneficioutilizado']),
+          false
+        );
+        const curStatus = String(
+          readField(matchedCard, cardsMeta, ['status']) ?? ''
+        ).trim();
+        const curCoupon = String(
+          readField(matchedCard, cardsMeta, ['cupomgerado']) ?? ''
+        ).trim();
+
+        const needsUpdate =
+          curValid !== validCount ||
+          curFilled !== validCount ||
+          curAvail !== isAvailable ||
+          curUsed !== isUsed ||
+          curStatus !== nocoStatus ||
+          curCoupon !== generatedCoupon;
+
+        if (needsUpdate) {
+          await updateRecord('cartaoFidelidade', cardPk, [
+            { aliases: ['title'], value: expectedTitle },
+            { aliases: ['comprasvalidas'], value: validCount },
+            { aliases: ['espacopreenchido'], value: validCount },
+            { aliases: ['beneficiodisponivel'], value: isAvailable },
+            { aliases: ['beneficioutilizado'], value: isUsed },
+            ...(completedDate
+              ? [{ aliases: ['dataconclusao'], value: completedDate }]
+              : []),
+            { aliases: ['cupomgerado'], value: generatedCoupon },
+            { aliases: ['status'], value: nocoStatus },
+          ]);
+        }
+      }
+    } else {
+      const createdCard = await createRecord('cartaoFidelidade', [
+        { aliases: ['title'], value: expectedTitle },
+        { aliases: ['comprasvalidas'], value: validCount },
+        { aliases: ['espacopreenchido'], value: validCount },
+        { aliases: ['beneficiodisponivel'], value: isAvailable },
+        { aliases: ['beneficioutilizado'], value: isUsed },
+        ...(completedDate
+          ? [{ aliases: ['dataconclusao'], value: completedDate }]
+          : []),
+        { aliases: ['cupomgerado'], value: generatedCoupon },
+        { aliases: ['status'], value: nocoStatus },
+      ]);
+      const cardPk = getRecordPk(createdCard.record, createdCard.meta);
+      if (cardPk) {
+        nocoCardPkByCardId.set(card.cardId, cardPk);
+        const linked = await linkRecordsWithRetry({
+          sourceTable: 'cartaoFidelidade',
+          sourceRecordId: cardPk,
+          targetTable: 'clientes',
+          targetRecordId: customerId,
+          linkAliasHints: ['clientes', 'cliente'],
+        });
+        if (strict && !linked) {
+          throw new NocoApiError(
+            'Não foi possível vincular o cartão fidelidade ao cliente no NocoDB.',
+            502
+          );
+        }
+      }
+    }
+  }
+
+  for (const coupon of loyalty.coupons) {
+    const matchedCoupon = existingCupons.find((row) => {
+      const code = String(readField(row, cuponsMeta, ['codigo']) ?? '')
+        .trim()
+        .toUpperCase();
+      return code === coupon.code.trim().toUpperCase();
+    });
+
+    const discountPct = Math.round((coupon.discountRate || 0.2) * 100);
+    const targetStatus =
+      coupon.status === 'used' ? 'Utilizado,' : 'Disponível';
+    const createdDate = coupon.issuedAt ? coupon.issuedAt.slice(0, 10) : undefined;
+    const usedDate = coupon.usedAt ? coupon.usedAt.slice(0, 10) : undefined;
+    const nocoCardPk = nocoCardPkByCardId.get(coupon.cardId);
+
+    if (matchedCoupon) {
+      const couponPk = getRecordPk(matchedCoupon, cuponsMeta);
+      if (couponPk) {
+        nocoCouponIdsByCode.set(coupon.code.toUpperCase(), couponPk);
+        const curStatusRaw = String(
+          readField(matchedCoupon, cuponsMeta, ['status']) ?? ''
+        ).trim();
+        const curStatusNorm = curStatusRaw.toLowerCase();
+        const isExpiredInNoco = curStatusNorm.includes('expirad');
+        const nextStatus = isExpiredInNoco ? curStatusRaw : targetStatus;
+        const statusDiffers =
+          nextStatus.replace(/,/g, '').toLowerCase() !==
+          curStatusRaw.replace(/,/g, '').toLowerCase();
+
+        if (statusDiffers) {
+          await updateRecord('cupons', couponPk, [
+            { aliases: ['status'], value: nextStatus },
+            ...(usedDate
+              ? [
+                  {
+                    aliases: ['datadautiliacacao', 'datadautilizacao'],
+                    value: usedDate,
+                  },
+                ]
+              : []),
+          ]);
+        }
+
+        const orderIdToLink =
+          redeemedCouponCode &&
+          redeemedCouponCode.toUpperCase() === coupon.code.toUpperCase()
+            ? redeemedOrderId
+            : coupon.usedOrderId && /^\d+$/.test(String(coupon.usedOrderId))
+              ? String(coupon.usedOrderId)
+              : undefined;
+
+        if (coupon.status === 'used' && orderIdToLink) {
+          await linkRecordsWithRetry({
+            sourceTable: 'cupons',
+            sourceRecordId: couponPk,
+            targetTable: 'pedidos',
+            targetRecordId: orderIdToLink,
+            linkAliasHints: ['pedidoutilizado', 'pedidosclientes', 'pedido'],
+          });
+        }
+      }
+    } else {
+      const createdCoupon = await createRecord('cupons', [
+        { aliases: ['title'], value: `Fidelidade 20% · ${coupon.code}` },
+        { aliases: ['codigo'], value: coupon.code },
+        {
+          aliases: ['tipodedesconto'],
+          value: 'porcentagem ou valor fixo',
+        },
+        { aliases: ['valordesconto'], value: discountPct },
+        { aliases: ['status'], value: targetStatus },
+        ...(createdDate
+          ? [{ aliases: ['datadacriacao'], value: createdDate }]
+          : []),
+        ...(usedDate
+          ? [
+              {
+                aliases: ['datadautiliacacao', 'datadautilizacao'],
+                value: usedDate,
+              },
+            ]
+          : []),
+      ]);
+      const couponPk = getRecordPk(createdCoupon.record, createdCoupon.meta);
+      if (couponPk) {
+        nocoCouponIdsByCode.set(coupon.code.toUpperCase(), couponPk);
+        const linkedCust = await linkRecordsWithRetry({
+          sourceTable: 'cupons',
+          sourceRecordId: couponPk,
+          targetTable: 'clientes',
+          targetRecordId: customerId,
+          linkAliasHints: ['cliente', 'clientes'],
+        });
+        if (strict && !linkedCust) {
+          throw new NocoApiError(
+            'Não foi possível vincular o cupom de fidelidade ao cliente no NocoDB.',
+            502
+          );
+        }
+        if (nocoCardPk) {
+          await linkRecordsWithRetry({
+            sourceTable: 'cupons',
+            sourceRecordId: couponPk,
+            targetTable: 'cartaoFidelidade',
+            targetRecordId: nocoCardPk,
+            linkAliasHints: ['cartaofidelidade', 'cartaofidelidades'],
+          });
+        }
+        const orderIdToLink =
+          redeemedCouponCode &&
+          redeemedCouponCode.toUpperCase() === coupon.code.toUpperCase()
+            ? redeemedOrderId
+            : coupon.usedOrderId && /^\d+$/.test(String(coupon.usedOrderId))
+              ? String(coupon.usedOrderId)
+              : undefined;
+        if (coupon.status === 'used' && orderIdToLink) {
+          await linkRecordsWithRetry({
+            sourceTable: 'cupons',
+            sourceRecordId: couponPk,
+            targetTable: 'pedidos',
+            targetRecordId: orderIdToLink,
+            linkAliasHints: ['pedidoutilizado', 'pedidosclientes', 'pedido'],
+          });
+        }
+      }
+    }
+  }
+
+  return { nocoCouponIdsByCode };
+}
+
+async function syncAndPersistCustomerLoyalty(params: {
+  customerRow: Record<string, unknown>;
+  customerMeta: NocoTableMeta;
+  orders: Array<{
+    id: string;
+    code: string;
+    createdAt: string;
+    orderStatus?: string;
+    payment?: { status?: string };
+    paymentStatusNoco?: string;
+    pricing: { total: number; loyaltyCouponCode?: string };
+    items: unknown[];
+  }>;
+  markFirstPurchasePromoCode?: string;
+  redeemedOrderId?: string;
+  redeemedCouponCode?: string;
+  strict?: boolean;
+}): Promise<{
+  loyalty: LoyaltyState;
+  updatedObs: string;
+  nocoCouponIdsByCode: Map<string, string>;
+}> {
+  const {
+    customerRow,
+    customerMeta,
+    orders,
+    markFirstPurchasePromoCode,
+    redeemedOrderId,
+    redeemedCouponCode,
+    strict = false,
+  } = params;
+  const customerId = getRecordPk(customerRow, customerMeta);
+  const customerName =
+    sanitizeString(
+      String(
+        readField(customerRow, customerMeta, [
+          'nome',
+          'nomecompleto',
+          'name',
+        ]) ?? ''
+      ),
+      140
+    ) || 'Cliente Inside Ecobag';
+  const existingObs = String(
+    readField(customerRow, customerMeta, ['observacoes', 'obs']) ?? ''
+  );
+  const parsed = parseLoyaltyLedgerFromObservacoes(existingObs, customerId);
+  const reconciled = reconcileLoyaltyState({
+    customerId,
+    currentState: parsed,
+    orders: toLoyaltyCandidatesFromHydrated(orders),
+  });
+
+  // Check if any coupon was marked Expired/Used directly in NocoDB Cupons
+  if (customerId) {
+    try {
+      const cuponsMeta = await getTableMeta('cupons');
+      const nocoCupons = await fetchFullLinkedRecords({
+        sourceTable: 'clientes',
+        sourceRecordId: customerId,
+        targetTable: 'cupons',
+        linkAliasHints: ['cupons', 'cupom'],
+      });
+      for (const row of nocoCupons) {
+        const code = String(readField(row, cuponsMeta, ['codigo']) ?? '')
+          .trim()
+          .toUpperCase();
+        const st = String(readField(row, cuponsMeta, ['status']) ?? '')
+          .trim()
+          .toLowerCase();
+        if (!code) continue;
+        if (st.includes('expirad')) {
+          reconciled.coupons = reconciled.coupons.map((c) =>
+            c.code.toUpperCase() === code ? { ...c, status: 'used' as const } : c
+          );
+        }
+      }
+      reconciled.availableCoupon =
+        reconciled.coupons.find((c) => c.status === 'available') ?? null;
+    } catch {
+      // Continues with reconciled ledger if Cupons read is unavailable
+    }
+  }
+
+  let nextObs = existingObs;
+  if (markFirstPurchasePromoCode && !nextObs.includes(PROMO_MARKER)) {
+    nextObs = nextObs.trim()
+      ? `${nextObs.trim()}\n${PROMO_MARKER} (${markFirstPurchasePromoCode})`
+      : `${PROMO_MARKER} (${markFirstPurchasePromoCode})`;
+  }
+  nextObs = serializeLoyaltyToObservacoes(nextObs, reconciled);
+
+  const prevComparable = serializeLoyaltyToObservacoes(existingObs, parsed);
+  const changed =
+    nextObs !== prevComparable ||
+    Boolean(markFirstPurchasePromoCode && !existingObs.includes(PROMO_MARKER));
+
+  if (changed && customerId) {
+    if (strict) {
+      await updateRecord('clientes', customerId, [
+        { aliases: ['observacoes', 'obs'], value: nextObs },
+      ]);
+    } else {
+      await updateRecord('clientes', customerId, [
+        { aliases: ['observacoes', 'obs'], value: nextObs },
+      ]).catch(() => {});
+    }
+  }
+
+  let nocoCouponIdsByCode = new Map<string, string>();
+  if (customerId) {
+    if (strict) {
+      const synced = await syncLoyaltyTablesInNocoDB({
+        customerId,
+        customerName,
+        loyalty: reconciled,
+        redeemedOrderId,
+        redeemedCouponCode,
+        strict: true,
+      });
+      nocoCouponIdsByCode = synced.nocoCouponIdsByCode;
+    } else {
+      try {
+        const synced = await syncLoyaltyTablesInNocoDB({
+          customerId,
+          customerName,
+          loyalty: reconciled,
+          redeemedOrderId,
+          redeemedCouponCode,
+          strict: false,
+        });
+        nocoCouponIdsByCode = synced.nocoCouponIdsByCode;
+      } catch {
+        // Read endpoints preserve reconciled state if NocoDB rate limit occurs
+      }
+    }
+  }
+
+  return { loyalty: reconciled, updatedObs: nextObs, nocoCouponIdsByCode };
 }
 
 async function fetchCustomerAddresses(customerId: string) {
@@ -481,12 +980,13 @@ async function fetchCatalogFromNocoDB(): Promise<CatalogPayload> {
       const data = { sizes, productIds };
       catalogCache = { fetchedAt: Date.now(), data };
       return data;
-    } catch {
-      // Se já houver catálogo válido em cache, preserva-o em vez de sobrescrever
+    } catch (err) {
       if (catalogCache) {
         return catalogCache.data;
       }
-      // Preserva catálogo padrão caso NocoDB ainda esteja vazio ou sem credenciais
+      if (getNocoConfigStatus().configured) {
+        throw err;
+      }
       return { sizes, productIds };
     } finally {
       catalogInFlight = null;
@@ -790,6 +1290,9 @@ async function hydrateOrderRow(
       shippingFee?: number;
       total?: number;
       firstPurchasePromoApplied?: boolean;
+      loyaltyCouponApplied?: boolean;
+      loyaltyCouponCode?: string;
+      loyaltyDiscountAmount?: number;
     };
     payment?: {
       method?: PaymentMethod;
@@ -819,6 +1322,9 @@ async function hydrateOrderRow(
 
   const statusText = String(
     readField(row, pedidosMeta, ['status']) ?? ''
+  ).trim();
+  const paymentStatusNoco = String(
+    readField(row, pedidosMeta, ['statuspagamento']) ?? ''
   ).trim();
 
   let currentStepIndex =
@@ -857,9 +1363,68 @@ async function hydrateOrderRow(
     );
     hydratedEntries.push(entry);
   }
-  const items = hydratedEntries.map((e) => e.item);
+  let finalHydratedEntries = hydratedEntries;
+  if (finalHydratedEntries.length === 0) {
+    const itensMeta = await getTableMeta('itensPedido').catch(() => null);
+    if (itensMeta) {
+      const linkedItens = await fetchFullLinkedRecords({
+        sourceTable: 'pedidos',
+        sourceRecordId: orderPk,
+        targetTable: 'itensPedido',
+        linkAliasHints: ['itens', 'itenspedido', 'itenspedidos'],
+      });
+      finalHydratedEntries = linkedItens.map((itRow, idx) => {
+        const itemPk = getRecordPk(itRow, itensMeta) || `item-${orderPk}-${idx}`;
+        const rawCfg = parseJsonSafe<Record<string, unknown> | null>(
+          readField(itRow, itensMeta, ['configuracao3d']),
+          null
+        );
+        const cfgObj =
+          (rawCfg?.configuration as Record<string, unknown> | undefined) ??
+          rawCfg ?? {
+            id:
+              sanitizeString(
+                String(
+                  readField(itRow, itensMeta, ['idconfiguracaoexterna']) ?? ''
+                ),
+                64
+              ) || `bag-${itemPk}`,
+            size: 'M',
+            bodyColor: '#DBD6BE',
+            handleColor: '#DBD6BE',
+            unifiedColor: true,
+            elements: [],
+            drawingStrokes: [],
+            drawingVisible: true,
+            modelProvider: 'procedural-v1',
+            updatedAt: createdAt,
+          };
+        return {
+          item: {
+            id: itemPk,
+            configuration: cfgObj,
+            quantity: Math.max(
+              1,
+              parseNumberCell(readField(itRow, itensMeta, ['quantidade']), 1)
+            ),
+            unitPrice: parseNumberCell(
+              readField(itRow, itensMeta, ['valorunitario']),
+              DEFAULT_BAG_SIZES.M.price
+            ),
+            previewDataUrl: '',
+            createdAt,
+          },
+          fileName: `item-${itemPk}.json`,
+          attachment: readField(itRow, itensMeta, ['modelo3dpersonalizado']) ?? null,
+          summary: null,
+          fullFile: null,
+        };
+      });
+    }
+  }
+  const items = finalHydratedEntries.map((e) => e.item);
 
-  // Linked Pagamento
+  // Linked Pagamento (lendo status real da tabela pagamentos)
   const linkedPays = pagMeta
     ? await fetchFullLinkedRecords({
         sourceTable: 'pedidos',
@@ -884,6 +1449,23 @@ async function hydrateOrderRow(
         )
       : null;
 
+  const payTableStatusRaw =
+    firstPay && pagMeta
+      ? String(
+          readField(firstPay, pagMeta, ['statusdopagamento']) ?? ''
+        ).trim()
+      : '';
+  const payTableFormaRaw =
+    firstPay && pagMeta
+      ? String(
+          readField(firstPay, pagMeta, ['formadepagamento']) ?? ''
+        ).trim()
+      : '';
+  const payTableDateRaw =
+    firstPay && pagMeta
+      ? String(readField(firstPay, pagMeta, ['datadopagamento']) ?? '').trim()
+      : '';
+
   const discountAmount = parseNumberCell(
     readField(row, pedidosMeta, ['descontogeral']),
     eventosJson?.pricing?.discountAmount ?? 0
@@ -906,13 +1488,26 @@ async function hydrateOrderRow(
     eventosJson?.pricing?.total ??
     Math.max(0, Math.round((subtotal - discountAmount + shippingFee) * 100) / 100);
 
-  const payment = eventosJson?.payment ?? {
-    method: payObs?.method ?? ('credit_card_demo' as const),
-    label: payObs?.label ?? 'Cartão de Crédito',
-    last4: payObs?.last4,
-    installments: payObs?.installments,
-    status: 'Aprovado' as const,
-    paidAt: payObs?.paidAt ?? createdAt,
+  const normalizedPayStatus =
+    payTableStatusRaw.toLowerCase() === 'aprovado' || !payTableStatusRaw
+      ? ('Aprovado' as const)
+      : (payTableStatusRaw as 'Aprovado');
+
+  const payment = {
+    method:
+      eventosJson?.payment?.method ??
+      payObs?.method ??
+      (payTableFormaRaw.toLowerCase().includes('pix')
+        ? ('pix_demo' as const)
+        : ('credit_card_demo' as const)),
+    label:
+      eventosJson?.payment?.label ??
+      payObs?.label ??
+      (payTableFormaRaw || 'Cartão de Crédito'),
+    last4: eventosJson?.payment?.last4 ?? payObs?.last4,
+    installments: eventosJson?.payment?.installments ?? payObs?.installments,
+    status: normalizedPayStatus,
+    paidAt: eventosJson?.payment?.paidAt ?? payObs?.paidAt ?? (payTableDateRaw || createdAt),
   };
 
   const shippingAddress = eventosJson?.shippingAddress ?? {
@@ -935,8 +1530,8 @@ async function hydrateOrderRow(
   };
 
   const reconstructedErpItems =
-    hydratedEntries.length > 0
-      ? buildErpItemsFromHydrated(hydratedEntries)
+    finalHydratedEntries.length > 0
+      ? buildErpItemsFromHydrated(finalHydratedEntries)
       : Array.isArray(eventosJson?.erpPayload?.items)
         ? (eventosJson.erpPayload.items as Array<Record<string, unknown>>)
         : [];
@@ -959,7 +1554,16 @@ async function hydrateOrderRow(
       discountAmount,
       shippingFee,
       finalTotal: total,
-      firstPurchasePromoUsed: discountAmount > 0,
+      firstPurchasePromoUsed:
+        eventosJson?.pricing?.firstPurchasePromoApplied ??
+        (!eventosJson?.pricing?.loyaltyCouponApplied && discountAmount > 0),
+      ...(eventosJson?.pricing?.loyaltyCouponCode
+        ? {
+            loyaltyCouponCode: eventosJson.pricing.loyaltyCouponCode,
+            loyaltyDiscountAmount:
+              eventosJson.pricing.loyaltyDiscountAmount ?? discountAmount,
+          }
+        : {}),
     },
     payment,
   };
@@ -977,8 +1581,19 @@ async function hydrateOrderRow(
       shippingFee,
       total,
       firstPurchasePromoApplied:
-        eventosJson?.pricing?.firstPurchasePromoApplied ?? discountAmount > 0,
+        eventosJson?.pricing?.firstPurchasePromoApplied ??
+        (!eventosJson?.pricing?.loyaltyCouponApplied && discountAmount > 0),
+      ...(eventosJson?.pricing?.loyaltyCouponApplied
+        ? {
+            loyaltyCouponApplied: true,
+            loyaltyCouponCode: eventosJson.pricing.loyaltyCouponCode,
+            loyaltyDiscountAmount:
+              eventosJson.pricing.loyaltyDiscountAmount ?? discountAmount,
+          }
+        : {}),
     },
+    orderStatus: statusText || undefined,
+    paymentStatusNoco: payTableStatusRaw || paymentStatusNoco || undefined,
     payment,
     currentStepIndex,
     ...(eventosJson?.deliveryConfirmation
@@ -1082,6 +1697,112 @@ nocodbRouter.get(
   }
 );
 
+// --- Consulta Automática de CEP (ViaCEP com fallback confiável BrasilAPI) ---
+nocodbRouter.get('/cep/:cep', async (req: Request, res: Response) => {
+  const cepDigits = normalizeCep(String(req.params.cep ?? ''));
+  if (!/^\d{8}$/.test(cepDigits)) {
+    res.status(400).json({
+      error: 'Informe um CEP válido com 8 dígitos.',
+      code: 'INVALID_CEP',
+    });
+    return;
+  }
+
+  // 1. Consulta principal ao ViaCEP
+  try {
+    const viaCepRes = await fetch(
+      `https://viacep.com.br/ws/${cepDigits}/json/`,
+      {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(6500),
+      }
+    );
+
+    if (viaCepRes.ok) {
+      const data = (await viaCepRes.json()) as {
+        cep?: string;
+        logradouro?: string;
+        complemento?: string;
+        bairro?: string;
+        localidade?: string;
+        uf?: string;
+        erro?: boolean | string;
+      };
+
+      if (data?.erro === true || data?.erro === 'true') {
+        res.status(404).json({
+          error:
+            'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.',
+          code: 'CEP_NOT_FOUND',
+        });
+        return;
+      }
+
+      if (data?.localidade && data?.uf) {
+        res.json({
+          cep: formatCepDisplay(cepDigits),
+          street: sanitizeString(data.logradouro, 180),
+          neighborhood: sanitizeString(data.bairro, 120),
+          city: sanitizeString(data.localidade, 120),
+          state: sanitizeString(data.uf, 2).toUpperCase(),
+          source: 'viacep',
+        });
+        return;
+      }
+    }
+  } catch {
+    // Segue para fallback BrasilAPI quando houver timeout/indisponibilidade
+  }
+
+  // 2. Fallback para BrasilAPI caso ViaCEP esteja indisponível
+  try {
+    const brRes = await fetch(
+      `https://brasilapi.com.br/api/cep/v1/${cepDigits}`,
+      {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5500),
+      }
+    );
+
+    if (brRes.status === 404) {
+      res.status(404).json({
+        error:
+          'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.',
+        code: 'CEP_NOT_FOUND',
+      });
+      return;
+    }
+
+    if (brRes.ok) {
+      const data = (await brRes.json()) as {
+        street?: string;
+        neighborhood?: string;
+        city?: string;
+        state?: string;
+      };
+      if (data?.city && data?.state) {
+        res.json({
+          cep: formatCepDisplay(cepDigits),
+          street: sanitizeString(data.street, 180),
+          neighborhood: sanitizeString(data.neighborhood, 120),
+          city: sanitizeString(data.city, 120),
+          state: sanitizeString(data.state, 2).toUpperCase(),
+          source: 'brasilapi',
+        });
+        return;
+      }
+    }
+  } catch {
+    // Ambas as consultas externas indisponíveis no momento
+  }
+
+  res.status(503).json({
+    error:
+      'Não foi possível consultar o CEP no momento. Você pode preencher o endereço manualmente.',
+    code: 'CEP_LOOKUP_UNAVAILABLE',
+  });
+});
+
 // --- Clientes: Login / Lookup ---
 nocodbRouter.post(
   '/clientes/login',
@@ -1119,12 +1840,18 @@ nocodbRouter.post(
           const customerId = getRecordPk(custRow, custMeta);
           const addresses = await fetchCustomerAddresses(customerId);
           const orders = await fetchCustomerFullOrders(customerId, email);
+          const { loyalty } = await syncAndPersistCustomerLoyalty({
+            customerRow: custRow,
+            customerMeta: custMeta,
+            orders,
+          });
 
           const profile = mapCustomerRow(
             custRow,
             custMeta,
             addresses,
-            orders.length > 0
+            orders.length > 0,
+            loyalty
           );
 
           const payload: LoginResponsePayload = { customer: profile, orders };
@@ -1149,6 +1876,133 @@ nocodbRouter.post(
       }
 
       res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// --- Fidelidade Digital & Consulta ERP/WMS ---
+nocodbRouter.get(
+  '/fidelidade',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const customerId = sanitizeString(req.query.customerId, 64);
+      const email = sanitizeString(req.query.email, 160).toLowerCase();
+      if (!customerId && !email) {
+        res.status(400).json({ error: 'Informe customerId ou email.' });
+        return;
+      }
+
+      const found = email
+        ? await findRecordByAliases(
+            'clientes',
+            ['email', 'emailcliente', 'mail'],
+            email,
+            true
+          )
+        : await getRecordByPk('clientes', customerId);
+
+      if (!found.record) {
+        res.status(404).json({ error: 'Cliente não encontrado.' });
+        return;
+      }
+
+      const resolvedId = getRecordPk(found.record, found.meta);
+      const resolvedEmail = sanitizeString(
+        String(
+          readField(found.record, found.meta, ['email', 'emailcliente', 'mail']) ??
+            email
+        ),
+        160
+      ).toLowerCase();
+
+      const orders = await fetchCustomerFullOrders(resolvedId, resolvedEmail);
+      const { loyalty } = await syncAndPersistCustomerLoyalty({
+        customerRow: found.record,
+        customerMeta: found.meta,
+        orders,
+      });
+
+      res.json({
+        loyalty,
+        erpSync: buildErpLoyaltySyncInfo(loyalty),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+nocodbRouter.get(
+  '/erp/fidelidade',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const customerId = sanitizeString(req.query.customerId, 64);
+      const email = sanitizeString(req.query.email, 160).toLowerCase();
+
+      if (customerId || email) {
+        const found = email
+          ? await findRecordByAliases(
+              'clientes',
+              ['email', 'emailcliente', 'mail'],
+              email,
+              true
+            )
+          : await getRecordByPk('clientes', customerId);
+        if (!found.record) {
+          res.status(404).json({ error: 'Cliente não encontrado.' });
+          return;
+        }
+        const cid = getRecordPk(found.record, found.meta);
+        const cemail = sanitizeString(
+          String(
+            readField(found.record, found.meta, ['email', 'emailcliente', 'mail']) ??
+              email
+          ),
+          160
+        ).toLowerCase();
+        const orders = await fetchCustomerFullOrders(cid, cemail);
+        const { loyalty } = await syncAndPersistCustomerLoyalty({
+          customerRow: found.record,
+          customerMeta: found.meta,
+          orders,
+        });
+        res.json({
+          targetModule: 'Pedidos de Clientes / Fidelidade',
+          customerId: cid,
+          customerEmail: cemail,
+          loyalty,
+          erpLoyalty: buildErpLoyaltySyncInfo(loyalty),
+        });
+        return;
+      }
+
+      const { meta, list } = await listRecords('clientes', { limit: 100 });
+      const records = list.map((row) => {
+        const cid = getRecordPk(row, meta);
+        const obs = String(readField(row, meta, ['observacoes', 'obs']) ?? '');
+        const cemail = sanitizeString(
+          String(readField(row, meta, ['email', 'emailcliente', 'mail']) ?? ''),
+          160
+        );
+        const cname = sanitizeString(
+          String(readField(row, meta, ['nome', 'nomecompleto', 'name']) ?? ''),
+          140
+        );
+        const loyalty = parseLoyaltyLedgerFromObservacoes(obs, cid);
+        return {
+          ...buildErpLoyaltySyncInfo(loyalty),
+          customerName: cname,
+          customerEmail: cemail,
+        };
+      });
+
+      res.json({
+        targetModule: 'Pedidos de Clientes / Fidelidade',
+        count: records.length,
+        records,
+      });
     } catch (err) {
       next(err);
     }
@@ -1293,6 +2147,7 @@ nocodbRouter.post(
       const street = sanitizeString(req.body?.street, 180);
       const number = sanitizeString(req.body?.number, 30);
       const complement = sanitizeString(req.body?.complement, 120);
+      const reference = sanitizeString(req.body?.reference, 180);
       const neighborhood = sanitizeString(req.body?.neighborhood, 120);
       const city = sanitizeString(req.body?.city, 120);
       const state = sanitizeString(req.body?.state, 2).toUpperCase();
@@ -1327,19 +2182,26 @@ nocodbRouter.post(
         { aliases: ['pais'], value: 'Brasil' },
         {
           aliases: ['referencia'],
-          value: isDefault ? DEFAULT_ADDR_MARKER : undefined,
+          value: encodeAddressReferenceField(reference, isDefault),
         },
         { aliases: ['ativo'], value: true },
       ]);
 
       const addressPk = getRecordPk(record, meta);
-      await tryLinkRecords({
+      const linked = await linkRecordsWithRetry({
         sourceTable: 'enderecos',
         sourceRecordId: addressPk,
         targetTable: 'clientes',
         targetRecordId: customerId,
         linkAliasHints: ['cliente', 'clientes'],
       });
+      if (!linked) {
+        await deleteRecord('enderecos', addressPk).catch(() => {});
+        throw new NocoApiError(
+          'Não foi possível vincular o endereço ao cadastro do cliente no NocoDB.',
+          502
+        );
+      }
 
       invalidateCustomerCaches(undefined, customerId);
       res.status(201).json({ address: mapAddressRow(record, meta) });
@@ -1424,14 +2286,21 @@ nocodbRouter.post(
         Array.isArray(req.body?.items) ? req.body.items : []
       ) as Array<Record<string, unknown>>;
       const paymentInput = req.body?.payment ?? {};
+      const rawIdempotencyKey = sanitizeString(req.body?.idempotencyKey, 80);
+      const requestedCouponCode = sanitizeString(
+        req.body?.loyaltyCouponCode,
+        64
+      ).toUpperCase();
 
       const name = sanitizeString(customerInput.name, 140);
       const email = sanitizeString(customerInput.email, 160).toLowerCase();
       const phone = sanitizeString(customerInput.phone, 40);
+      const phoneDigits = phone.replace(/\D/g, '');
 
-      if (!name || !isValidEmail(email) || !phone) {
+      if (!name || !isValidEmail(email) || phoneDigits.length < 8) {
         res.status(400).json({
-          error: 'Informe nome, e-mail válido e telefone para confirmar o pedido.',
+          error:
+            'Informe nome completo, e-mail válido e telefone com DDD para concluir o pedido.',
         });
         return;
       }
@@ -1440,6 +2309,7 @@ nocodbRouter.post(
       const street = sanitizeString(addressInput.street, 180);
       const number = sanitizeString(addressInput.number, 30);
       const complement = sanitizeString(addressInput.complement, 120);
+      const reference = sanitizeString(addressInput.reference, 180);
       const neighborhood = sanitizeString(addressInput.neighborhood, 120);
       const city = sanitizeString(addressInput.city, 120);
       const state = sanitizeString(addressInput.state, 2).toUpperCase();
@@ -1450,11 +2320,11 @@ nocodbRouter.post(
         !number ||
         !neighborhood ||
         !city ||
-        state.length !== 2
+        !VALID_BRAZILIAN_UFS.has(state)
       ) {
         res.status(400).json({
           error:
-            'Endereço incompleto. Preencha CEP (8 dígitos), rua, número, bairro, cidade e UF.',
+            'Endereço incompleto ou inválido. Verifique CEP (8 dígitos), rua, número, bairro, cidade e UF válida.',
         });
         return;
       }
@@ -1467,15 +2337,32 @@ nocodbRouter.post(
       }
 
       const paymentMethodRaw = sanitizeString(paymentInput.method, 40);
-      const paymentMethod: PaymentMethod =
-        paymentMethodRaw === 'pix_demo' || paymentMethodRaw === 'boleto_demo'
-          ? paymentMethodRaw
-          : 'credit_card_demo';
+      if (
+        paymentMethodRaw !== 'credit_card_demo' &&
+        paymentMethodRaw !== 'pix_demo' &&
+        paymentMethodRaw !== 'boleto_demo'
+      ) {
+        res.status(400).json({
+          error: 'Selecione um método de pagamento válido.',
+        });
+        return;
+      }
+      const paymentMethod: PaymentMethod = paymentMethodRaw;
 
       const last4Digits = sanitizeString(
         String(paymentInput.last4 ?? '').replace(/\D/g, ''),
         4
       );
+      if (
+        paymentMethod === 'credit_card_demo' &&
+        last4Digits.length > 0 &&
+        last4Digits.length < 4
+      ) {
+        res.status(400).json({
+          error: 'Informe os 4 últimos dígitos do cartão ou deixe em branco.',
+        });
+        return;
+      }
       const installments =
         paymentMethod === 'credit_card_demo'
           ? Math.max(
@@ -1483,6 +2370,53 @@ nocodbRouter.post(
               Math.min(12, Math.round(Number(paymentInput.installments) || 1))
             )
           : undefined;
+
+      // 0. Idempotency guard: avoid duplicate order creation on double-clicks/retries
+      if (rawIdempotencyKey) {
+        const dupLookup = await findRecordByAliases(
+          'pedidos',
+          ['chaveidempotencia'],
+          rawIdempotencyKey,
+          false
+        ).catch(() => ({ meta: null, record: null }));
+        if (dupLookup.record && dupLookup.meta) {
+          const dupCustomerLookup = await findRecordByAliases(
+            'clientes',
+            ['email', 'emailcliente', 'mail'],
+            email,
+            true
+          ).catch(() => ({ meta: null, record: null }));
+          if (dupCustomerLookup.record && dupCustomerLookup.meta) {
+            const dupCid = getRecordPk(
+              dupCustomerLookup.record,
+              dupCustomerLookup.meta
+            );
+            const [dupAddrs, dupOrders] = await Promise.all([
+              fetchCustomerAddresses(dupCid),
+              fetchCustomerFullOrders(dupCid, email),
+            ]);
+            const dupOrderPk = getRecordPk(dupLookup.record, dupLookup.meta);
+            const matchedOrder =
+              dupOrders.find((o) => o.id === dupOrderPk) ?? dupOrders[0];
+            if (matchedOrder) {
+              const { loyalty } = await syncAndPersistCustomerLoyalty({
+                customerRow: dupCustomerLookup.record,
+                customerMeta: dupCustomerLookup.meta,
+                orders: dupOrders,
+              });
+              const dupCust = mapCustomerRow(
+                dupCustomerLookup.record,
+                dupCustomerLookup.meta,
+                dupAddrs,
+                dupOrders.length > 0,
+                loyalty
+              );
+              res.status(200).json({ order: matchedOrder, customer: dupCust });
+              return;
+            }
+          }
+        }
+      }
 
       // 1. Canonical prices & Product IDs from Produtos
       const { sizes: catalog, productIds } = await fetchCatalogFromNocoDB();
@@ -1597,22 +2531,65 @@ nocodbRouter.post(
       }
 
       const customerId = getRecordPk(customerRow, customerMeta);
-
-      // Verify first-purchase eligibility without loading full historical payloads
       const existingObs = String(
         readField(customerRow, customerMeta, ['observacoes', 'obs']) ?? ''
       );
-      let isEligibleFirstPurchase = false;
-      if (isNewCustomer) {
-        isEligibleFirstPurchase = true;
-      } else if (!existingObs.includes(PROMO_MARKER)) {
-        const hasPrior = await hasCustomerPriorOrders(customerId);
-        isEligibleFirstPurchase = !hasPrior;
+
+      // Load historical orders & reconcile Loyalty Card BEFORE pricing/coupon validation
+      const priorOrders = isNewCustomer
+        ? []
+        : await fetchCustomerFullOrders(customerId, email);
+      const parsedPriorLoyalty = parseLoyaltyLedgerFromObservacoes(
+        existingObs,
+        customerId
+      );
+      const currentLoyalty = reconcileLoyaltyState({
+        customerId,
+        currentState: parsedPriorLoyalty,
+        orders: toLoyaltyCandidatesFromHydrated(priorOrders),
+      });
+
+      // Validate Loyalty Coupon on server if supplied
+      let loyaltyCouponApplied = false;
+      let validatedCouponCode: string | undefined;
+      let loyaltyDiscountAmount = 0;
+
+      if (requestedCouponCode) {
+        const couponCheck = validateLoyaltyCouponForCustomer(
+          currentLoyalty,
+          requestedCouponCode
+        );
+        if (!couponCheck.valid) {
+          res.status(400).json({
+            error: couponCheck.reason,
+            code: 'INVALID_LOYALTY_COUPON',
+          });
+          return;
+        }
+        loyaltyCouponApplied = true;
+        validatedCouponCode = couponCheck.coupon.code;
+        loyaltyDiscountAmount =
+          Math.round(subtotal * couponCheck.coupon.discountRate * 100) / 100;
       }
 
-      const discountAmount = isEligibleFirstPurchase
-        ? Math.round(subtotal * 0.05 * 100) / 100
-        : 0;
+      // First-purchase 5% promotion (preserved intact when loyalty coupon is not used)
+      let isEligibleFirstPurchase = false;
+      if (!loyaltyCouponApplied) {
+        if (isNewCustomer) {
+          isEligibleFirstPurchase = true;
+        } else if (
+          !existingObs.includes(PROMO_MARKER) &&
+          priorOrders.length === 0
+        ) {
+          isEligibleFirstPurchase = true;
+        }
+      }
+
+      const discountAmount = loyaltyCouponApplied
+        ? loyaltyDiscountAmount
+        : isEligibleFirstPurchase
+          ? Math.round(subtotal * 0.05 * 100) / 100
+          : 0;
       const shippingFee = 0;
       const total = Math.max(
         0,
@@ -1630,7 +2607,45 @@ nocodbRouter.post(
           a.number.trim().toLowerCase() === number.toLowerCase()
       );
 
-      if (!savedAddress) {
+      if (savedAddress) {
+        const needsAddressSync =
+          savedAddress.street !== street ||
+          (savedAddress.complement ?? '') !== complement ||
+          (savedAddress.reference ?? '') !== reference ||
+          savedAddress.neighborhood !== neighborhood ||
+          savedAddress.city !== city ||
+          savedAddress.state !== state;
+
+        if (needsAddressSync) {
+          const updatedAddr = await updateRecord('enderecos', savedAddress.id, [
+            { aliases: ['rua', 'logradouro'], value: street },
+            { aliases: ['complemento'], value: complement },
+            { aliases: ['bairro'], value: neighborhood },
+            { aliases: ['cidade'], value: city },
+            { aliases: ['estado', 'uf'], value: state },
+            {
+              aliases: ['referencia'],
+              value: encodeAddressReferenceField(
+                reference,
+                savedAddress.isDefault
+              ),
+            },
+          ]).catch(() => null);
+
+          savedAddress = updatedAddr
+            ? mapAddressRow(updatedAddr.record, updatedAddr.meta)
+            : {
+                ...savedAddress,
+                street,
+                complement,
+                ...(reference ? { reference } : {}),
+                neighborhood,
+                city,
+                state,
+              };
+        }
+      } else {
+        const isFirstAddr = mappedAddresses.length === 0;
         const createdAddr = await createRecord('enderecos', [
           {
             aliases: ['identificacao', 'apelido', 'label'],
@@ -1649,24 +2664,31 @@ nocodbRouter.post(
           { aliases: ['telefoneentrega'], value: phone },
           {
             aliases: ['referencia'],
-            value: mappedAddresses.length === 0 ? DEFAULT_ADDR_MARKER : undefined,
+            value: encodeAddressReferenceField(reference, isFirstAddr),
           },
           { aliases: ['ativo'], value: true },
         ]);
         savedAddress = mapAddressRow(createdAddr.record, createdAddr.meta);
         mappedAddresses.push(savedAddress);
-        await tryLinkRecords({
+        const addrLinked = await linkRecordsWithRetry({
           sourceTable: 'enderecos',
           sourceRecordId: savedAddress.id,
           targetTable: 'clientes',
           targetRecordId: customerId,
           linkAliasHints: ['cliente', 'clientes'],
         });
+        if (!addrLinked) {
+          throw new NocoApiError(
+            'Não foi possível vincular o endereço de entrega ao cadastro do cliente.',
+            502
+          );
+        }
       }
 
       // 4. Build Order & ERP payload
       const nowIso = new Date().toISOString();
       const orderCode = `IE-${String(Math.floor(10000 + Math.random() * 89999))}`;
+      const idempotencyStored = rawIdempotencyKey || orderCode;
       const paymentLabel =
         paymentMethod === 'credit_card_demo'
           ? `Cartão de Crédito${
@@ -1688,10 +2710,13 @@ nocodbRouter.post(
         paidAt: nowIso,
       };
 
-      const erpPayload = {
-        schemaVersion: '1.0' as const,
-        targetModule: 'Pedidos de Clientes' as const,
-        integrationStatus: 'pending_erp_connection' as const,
+      const erpPayload: Record<string, unknown> & {
+        items: Array<Record<string, unknown>>;
+        financials: Record<string, unknown>;
+      } = {
+        schemaVersion: '1.0',
+        targetModule: 'Pedidos de Clientes',
+        integrationStatus: 'pending_erp_connection',
         orderReference: orderCode,
         createdAt: nowIso,
         customer: { id: customerId, name, email, phone },
@@ -1721,6 +2746,12 @@ nocodbRouter.post(
           shippingFee,
           finalTotal: total,
           firstPurchasePromoUsed: isEligibleFirstPurchase,
+          ...(loyaltyCouponApplied
+            ? {
+                loyaltyCouponCode: validatedCouponCode,
+                loyaltyDiscountAmount,
+              }
+            : {}),
         },
         payment: paymentInfo,
       };
@@ -1741,361 +2772,500 @@ nocodbRouter.post(
             ? 'Boleto'
             : 'Cartao';
 
-      // 5. Insert Order in PedidosClientes
-      const createdOrder = await createRecord('pedidos', [
-        { aliases: ['numeropedido', 'codigo'], value: orderCode },
-        { aliases: ['datapedido'], value: nowIso },
-        {
-          aliases: ['status'],
-          value: mapStepToNocoPedidoStatus(currentStepIndex),
-        },
-        { aliases: ['canal'], value: 'Site 3D' },
-        { aliases: ['fretecobrado'], value: shippingFee },
-        { aliases: ['descontogeral'], value: discountAmount },
-        { aliases: ['formapagamento'], value: nocoFormaPagamento },
-        { aliases: ['statuspagamento'], value: 'Pago' },
-        {
-          aliases: ['provedorpagamento'],
-          value: 'Inside Ecobag',
-        },
-        { aliases: ['referenciapagamento'], value: `PAY-${orderCode}` },
-        { aliases: ['briefingpersonalizacao'], value: briefingSummary },
-        {
-          aliases: ['idprojeto3d'],
-          value: validatedItems[0]?.configuration.id,
-        },
-        { aliases: ['statusarte'], value: 'Aprovada' },
-        {
-          aliases: ['statusentrega'],
-          value: mapStepToNocoEntregaStatus(currentStepIndex),
-        },
-        {
-          aliases: ['eventosrastreio'],
-          value: {
-            currentStepIndex,
-            timeline,
-            customerSnapshot: { name, email, phone },
-            shippingAddress: savedAddress,
-            pricing: {
-              subtotal,
-              discountAmount,
-              shippingFee,
-              total,
-              firstPurchasePromoApplied: isEligibleFirstPurchase,
+      // Track created record IDs for atomic rollback if any step fails
+      let createdOrderId: string | null = null;
+      const createdPersIds: string[] = [];
+      let createdPayId: string | null = null;
+
+      try {
+        // 5. Insert Order in PedidosClientes
+        const createdOrder = await createRecord('pedidos', [
+          { aliases: ['numeropedido', 'codigo'], value: orderCode },
+          { aliases: ['datapedido'], value: nowIso },
+          {
+            aliases: ['status'],
+            value: mapStepToNocoPedidoStatus(currentStepIndex),
+          },
+          { aliases: ['canal'], value: 'Site 3D' },
+          { aliases: ['fretecobrado'], value: shippingFee },
+          { aliases: ['descontogeral'], value: discountAmount },
+          { aliases: ['formapagamento'], value: nocoFormaPagamento },
+          { aliases: ['statuspagamento'], value: 'Pago' },
+          {
+            aliases: ['provedorpagamento'],
+            value: 'Inside Ecobag',
+          },
+          { aliases: ['referenciapagamento'], value: `PAY-${orderCode}` },
+          { aliases: ['briefingpersonalizacao'], value: briefingSummary },
+          {
+            aliases: ['idprojeto3d'],
+            value: validatedItems[0]?.configuration.id,
+          },
+          { aliases: ['statusarte'], value: 'Aprovada' },
+          {
+            aliases: ['statusentrega'],
+            value: mapStepToNocoEntregaStatus(currentStepIndex),
+          },
+          {
+            aliases: ['eventosrastreio'],
+            value: {
+              currentStepIndex,
+              timeline,
+              customerSnapshot: { name, email, phone },
+              shippingAddress: savedAddress,
+              pricing: {
+                subtotal,
+                discountAmount,
+                shippingFee,
+                total,
+                firstPurchasePromoApplied: isEligibleFirstPurchase,
+                ...(loyaltyCouponApplied
+                  ? {
+                      loyaltyCouponApplied: true,
+                      loyaltyCouponCode: validatedCouponCode,
+                      loyaltyDiscountAmount,
+                    }
+                  : {}),
+              },
+              payment: paymentInfo,
+              erpPayload: slimErpPayloadForPedidoRow(erpPayload),
             },
-            payment: paymentInfo,
-            erpPayload: slimErpPayloadForPedidoRow(erpPayload),
           },
-        },
-        { aliases: ['idpedidoexterno'], value: orderCode },
-        { aliases: ['chaveidempotencia'], value: orderCode },
-        {
-          aliases: ['observacoes'],
-          value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)}`,
-        },
-      ]);
-
-      const orderId = getRecordPk(createdOrder.record, createdOrder.meta);
-
-      await tryLinkRecords({
-        sourceTable: 'pedidos',
-        sourceRecordId: orderId,
-        targetTable: 'clientes',
-        targetRecordId: customerId,
-        linkAliasHints: ['cliente', 'clientes'],
-      });
-      await tryLinkRecords({
-        sourceTable: 'pedidos',
-        sourceRecordId: orderId,
-        targetTable: 'enderecos',
-        targetRecordId: savedAddress.id,
-        linkAliasHints: ['enderecoentrega', 'enderecos', 'endereco'],
-      });
-
-      // 6. Upload complete 3D configuration JSON to NocoDB Storage ("arquivo 3d")
-      //    and save only a compact summary/reference inside "configuracao 3d" (LongText)
-      const persistedItems: Array<{
-        item: (typeof validatedItems)[number];
-        fileName: string;
-        attachment: NocoAttachmentItem | null;
-        persId: string;
-      }> = [];
-      for (let itemIndex = 0; itemIndex < validatedItems.length; itemIndex++) {
-        const item = validatedItems[itemIndex];
-        const els = item.configuration.elements as Array<{
-          id?: string;
-          type?: string;
-          text?: string;
-          name?: string;
-          side?: string;
-          imageUrl?: string;
-          isCustomUpload?: boolean;
-          isCustomPhoto?: boolean;
-        }>;
-        const textsList = els
-          .filter((e) => e.type === 'text')
-          .map((e) => `${e.side ?? 'front'}: "${e.text ?? ''}"`);
-        const bottonsList = els
-          .filter((e) => e.type === 'botton')
-          .map((e) => `${e.side ?? 'front'}: ${e.name ?? 'Botton'}`);
-        const printsList = els
-          .filter((e) => e.type === 'print')
-          .map((e) => `${e.side ?? 'front'}: ${e.name ?? 'Estampa'}`);
-
-        const sizeLabel =
-          item.configuration.size === 'P'
-            ? 'Pequena'
-            : item.configuration.size === 'G'
-              ? 'Grande'
-              : 'Media';
-
-        const fullFilePayload: StoredPersonalizationFile = {
-          schemaVersion: '2.0',
-          source: 'Inside Ecobag 3D Studio',
-          orderCode,
-          projectId: item.configuration.id,
-          createdAt: nowIso,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          configuration: item.configuration,
-          previewDataUrl: item.previewDataUrl,
-        };
-        const fullJsonString = JSON.stringify(fullFilePayload);
-        const byteSize = Buffer.byteLength(fullJsonString, 'utf8');
-        const sha256 = crypto
-          .createHash('sha256')
-          .update(fullJsonString, 'utf8')
-          .digest('hex');
-        const safeProjectSlug =
-          item.configuration.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) ||
-          `item-${itemIndex + 1}`;
-        const fileName = `personalizacao-${orderCode}-${itemIndex + 1}-${safeProjectSlug}.json`;
-
-        const uploadedAttachments = await uploadJsonAttachment(
-          fileName,
-          fullJsonString
-        );
-
-        const summaryReferencePayload: StoredPersonalizationSummary = {
-          schemaVersion: '2.0',
-          storage: 'nocodb_attachment',
-          attachmentColumn: 'arquivo 3d',
-          fileName,
-          mimeType: 'application/json',
-          byteSize,
-          sha256,
-          orderCode,
-          projectId: item.configuration.id,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          summary: {
-            size: item.configuration.size,
-            bodyColor: item.configuration.bodyColor,
-            handleColor: item.configuration.handleColor,
-            unifiedColor: item.configuration.unifiedColor,
-            elementsCount: els.length,
-            elementsSummary: els.slice(0, 60).map((e) => ({
-              id: typeof e.id === 'string' ? e.id : undefined,
-              type: e.type,
-              side: e.side,
-              name: typeof e.name === 'string' ? e.name.slice(0, 80) : undefined,
-              text: typeof e.text === 'string' ? e.text.slice(0, 120) : undefined,
-              hasImageData: Boolean(
-                typeof e.imageUrl === 'string' && e.imageUrl.startsWith('data:')
-              ),
-            })),
-            drawingStrokesCount: item.configuration.drawingStrokes.length,
-            drawingVisible: item.configuration.drawingVisible,
-            hasPreviewImage: Boolean(item.previewDataUrl),
-          },
-          attachment: uploadedAttachments[0] ?? null,
-        };
-
-        const createdPers = await createRecord('personalizacoes', [
+          { aliases: ['idpedidoexterno'], value: orderCode },
+          { aliases: ['chaveidempotencia'], value: idempotencyStored },
           {
-            aliases: ['title'],
-            value: `${orderCode} · Ecobag ${item.configuration.size} (${item.quantity}x)`,
-          },
-          { aliases: ['tamanhodabolsa'], value: sizeLabel },
-          { aliases: ['cordabolsa'], value: item.configuration.bodyColor },
-          { aliases: ['cordaalca'], value: item.configuration.handleColor },
-          { aliases: ['idprojeto3d'], value: item.configuration.id },
-          {
-            aliases: ['arquivo3d', 'arquivo_3d_'],
-            value: uploadedAttachments,
-          },
-          {
-            aliases: ['textopersonalizado'],
-            value:
-              textsList.length > 0
-                ? textsList.join(' | ').slice(0, 50_000)
-                : 'Sem texto',
-          },
-          {
-            aliases: ['bottons'],
-            value:
-              bottonsList.length > 0
-                ? bottonsList.join(' | ').slice(0, 50_000)
-                : 'Sem bottons',
-          },
-          {
-            aliases: ['elementosadicionais'],
-            value: `Qtd: ${item.quantity} · Valor un.: ${item.unitPrice.toFixed(2)} · Estampas: ${
-              printsList.length > 0 ? printsList.join(', ') : 'Nenhuma'
-            } · Traços livres: ${item.configuration.drawingStrokes.length} · Arquivo 3D: ${fileName} (${byteSize} bytes)`.slice(
-              0,
-              50_000
-            ),
-          },
-          {
-            aliases: ['configuracao3d'],
-            value: JSON.stringify(summaryReferencePayload),
-          },
-          { aliases: ['datadacriacao'], value: nowIso.slice(0, 10) },
-          { aliases: ['status'], value: 'Aprovada' },
-          {
-            aliases: ['novasatualizacoes'],
-            value: `Personalização vinculada ao pedido ${orderCode}. Configuração 3D completa salva no anexo "${fileName}" (${byteSize} bytes).`,
+            aliases: ['observacoes'],
+            value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)}${
+              validatedCouponCode ? ` · Cupom ${validatedCouponCode}` : ''
+            }`,
           },
         ]);
 
-        const persId = getRecordPk(createdPers.record, createdPers.meta);
-        await tryLinkRecords({
-          sourceTable: 'personalizacoes',
-          sourceRecordId: persId,
-          targetTable: 'pedidos',
-          targetRecordId: orderId,
-          linkAliasHints: ['pedidosdosclientes', 'pedidos', 'pedido'],
-        });
+        createdOrderId = getRecordPk(createdOrder.record, createdOrder.meta);
+        if (!createdOrderId) {
+          throw new NocoApiError(
+            'Não foi possível confirmar o registro do pedido no NocoDB.',
+            502
+          );
+        }
 
-        const matchedProductId = productIds[item.configuration.size];
-        if (matchedProductId) {
-          await tryLinkRecords({
+        const [linkedClientOk, linkedAddrOk] = await Promise.all([
+          linkRecordsWithRetry({
+            sourceTable: 'pedidos',
+            sourceRecordId: createdOrderId,
+            targetTable: 'clientes',
+            targetRecordId: customerId,
+            linkAliasHints: ['cliente', 'clientes'],
+          }),
+          linkRecordsWithRetry({
+            sourceTable: 'pedidos',
+            sourceRecordId: createdOrderId,
+            targetTable: 'enderecos',
+            targetRecordId: savedAddress.id,
+            linkAliasHints: ['enderecoentrega', 'enderecos', 'endereco'],
+          }),
+        ]);
+
+        if (!linkedClientOk || !linkedAddrOk) {
+          throw new NocoApiError(
+            'Falha ao vincular o pedido ao cliente ou endereço de entrega no NocoDB.',
+            502
+          );
+        }
+
+        // 6. Upload complete 3D configuration JSON to NocoDB Storage & create Personalizacao rows
+        const persistedItems: Array<{
+          item: (typeof validatedItems)[number];
+          fileName: string;
+          attachment: NocoAttachmentItem | null;
+          persId: string;
+        }> = [];
+        for (let itemIndex = 0; itemIndex < validatedItems.length; itemIndex++) {
+          const item = validatedItems[itemIndex];
+          const els = item.configuration.elements as Array<{
+            id?: string;
+            type?: string;
+            text?: string;
+            name?: string;
+            side?: string;
+            imageUrl?: string;
+            isCustomUpload?: boolean;
+            isCustomPhoto?: boolean;
+          }>;
+          const textsList = els
+            .filter((e) => e.type === 'text')
+            .map((e) => `${e.side ?? 'front'}: "${e.text ?? ''}"`);
+          const bottonsList = els
+            .filter((e) => e.type === 'botton')
+            .map((e) => `${e.side ?? 'front'}: ${e.name ?? 'Botton'}`);
+          const printsList = els
+            .filter((e) => e.type === 'print')
+            .map((e) => `${e.side ?? 'front'}: ${e.name ?? 'Estampa'}`);
+
+          const sizeLabel =
+            item.configuration.size === 'P'
+              ? 'Pequena'
+              : item.configuration.size === 'G'
+                ? 'Grande'
+                : 'Media';
+
+          const fullFilePayload: StoredPersonalizationFile = {
+            schemaVersion: '2.0',
+            source: 'Inside Ecobag 3D Studio',
+            orderCode,
+            projectId: item.configuration.id,
+            createdAt: nowIso,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            configuration: item.configuration,
+            previewDataUrl: item.previewDataUrl,
+          };
+          const fullJsonString = JSON.stringify(fullFilePayload);
+          const byteSize = Buffer.byteLength(fullJsonString, 'utf8');
+          const sha256 = crypto
+            .createHash('sha256')
+            .update(fullJsonString, 'utf8')
+            .digest('hex');
+          const safeProjectSlug =
+            item.configuration.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) ||
+            `item-${itemIndex + 1}`;
+          const fileName = `personalizacao-${orderCode}-${itemIndex + 1}-${safeProjectSlug}.json`;
+
+          const uploadedAttachments = await uploadJsonAttachment(
+            fileName,
+            fullJsonString
+          );
+
+          const summaryReferencePayload: StoredPersonalizationSummary = {
+            schemaVersion: '2.0',
+            storage: 'nocodb_attachment',
+            attachmentColumn: 'arquivo 3d',
+            fileName,
+            mimeType: 'application/json',
+            byteSize,
+            sha256,
+            orderCode,
+            projectId: item.configuration.id,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            summary: {
+              size: item.configuration.size,
+              bodyColor: item.configuration.bodyColor,
+              handleColor: item.configuration.handleColor,
+              unifiedColor: item.configuration.unifiedColor,
+              elementsCount: els.length,
+              elementsSummary: els.slice(0, 60).map((e) => ({
+                id: typeof e.id === 'string' ? e.id : undefined,
+                type: e.type,
+                side: e.side,
+                name: typeof e.name === 'string' ? e.name.slice(0, 80) : undefined,
+                text: typeof e.text === 'string' ? e.text.slice(0, 120) : undefined,
+                hasImageData: Boolean(
+                  typeof e.imageUrl === 'string' && e.imageUrl.startsWith('data:')
+                ),
+              })),
+              drawingStrokesCount: item.configuration.drawingStrokes.length,
+              drawingVisible: item.configuration.drawingVisible,
+              hasPreviewImage: Boolean(item.previewDataUrl),
+            },
+            attachment: uploadedAttachments[0] ?? null,
+          };
+
+          const createdPers = await createRecord('personalizacoes', [
+            {
+              aliases: ['title'],
+              value: `${orderCode} · Ecobag ${item.configuration.size} (${item.quantity}x)`,
+            },
+            { aliases: ['tamanhodabolsa'], value: sizeLabel },
+            { aliases: ['cordabolsa'], value: item.configuration.bodyColor },
+            { aliases: ['cordaalca'], value: item.configuration.handleColor },
+            { aliases: ['idprojeto3d'], value: item.configuration.id },
+            {
+              aliases: ['arquivo3d', 'arquivo_3d_'],
+              value: uploadedAttachments,
+            },
+            {
+              aliases: ['textopersonalizado'],
+              value:
+                textsList.length > 0
+                  ? textsList.join(' | ').slice(0, 50_000)
+                  : 'Sem texto',
+            },
+            {
+              aliases: ['bottons'],
+              value:
+                bottonsList.length > 0
+                  ? bottonsList.join(' | ').slice(0, 50_000)
+                  : 'Sem bottons',
+            },
+            {
+              aliases: ['elementosadicionais'],
+              value: `Qtd: ${item.quantity} · Valor un.: ${item.unitPrice.toFixed(2)} · Estampas: ${
+                printsList.length > 0 ? printsList.join(', ') : 'Nenhuma'
+              } · Traços livres: ${item.configuration.drawingStrokes.length} · Arquivo 3D: ${fileName} (${byteSize} bytes)`.slice(
+                0,
+                50_000
+              ),
+            },
+            {
+              aliases: ['configuracao3d'],
+              value: JSON.stringify(summaryReferencePayload),
+            },
+            { aliases: ['datadacriacao'], value: nowIso.slice(0, 10) },
+            { aliases: ['status'], value: 'Aprovada' },
+            {
+              aliases: ['novasatualizacoes'],
+              value: `Personalização vinculada ao pedido ${orderCode}. Configuração 3D completa salva no anexo "${fileName}" (${byteSize} bytes).`,
+            },
+          ]);
+
+          const persId = getRecordPk(createdPers.record, createdPers.meta);
+          if (persId) createdPersIds.push(persId);
+
+          const persLinked = await linkRecordsWithRetry({
             sourceTable: 'personalizacoes',
             sourceRecordId: persId,
-            targetTable: 'produtos',
-            targetRecordId: matchedProductId,
-            linkAliasHints: ['produto', 'produtos'],
+            targetTable: 'pedidos',
+            targetRecordId: createdOrderId,
+            linkAliasHints: ['pedidosdosclientes', 'pedidos', 'pedido'],
+          });
+          if (!persLinked) {
+            throw new NocoApiError(
+              'Falha ao vincular a personalização 3D ao pedido.',
+              502
+            );
+          }
+
+          const matchedProductId = productIds[item.configuration.size];
+          if (matchedProductId) {
+            await tryLinkRecords({
+              sourceTable: 'personalizacoes',
+              sourceRecordId: persId,
+              targetTable: 'produtos',
+              targetRecordId: matchedProductId,
+              linkAliasHints: ['produto', 'produtos'],
+            });
+          }
+
+          persistedItems.push({
+            item,
+            fileName,
+            attachment: uploadedAttachments[0] ?? null,
+            persId,
           });
         }
 
-        persistedItems.push({
-          item,
-          fileName,
-          attachment: uploadedAttachments[0] ?? null,
-          persId,
+        // Enrich returned erpPayload items with their NocoDB personalizacao ID & retrieval endpoint
+        erpPayload.items = erpPayload.items.map((erpIt, idx) => {
+          const persisted = persistedItems[idx];
+          if (!persisted) return erpIt;
+          return {
+            ...erpIt,
+            personalizacaoId: persisted.persId,
+            configurationFileUrl: `/api/personalizacoes/${encodeURIComponent(persisted.persId)}/configuracao-3d`,
+            configurationDownloadUrl: `/api/personalizacoes/${encodeURIComponent(persisted.persId)}/configuracao-3d?download=1`,
+            configurationFileName: persisted.fileName,
+            attachment: persisted.attachment ?? undefined,
+          };
         });
-      }
 
-      // Enrich returned erpPayload items with their NocoDB personalizacao ID & retrieval endpoint
-      erpPayload.items = erpPayload.items.map((erpIt, idx) => {
-        const persisted = persistedItems[idx];
-        if (!persisted) return erpIt;
-        return {
-          ...erpIt,
-          personalizacaoId: persisted.persId,
-          configurationFileUrl: `/api/personalizacoes/${encodeURIComponent(persisted.persId)}/configuracao-3d`,
-          configurationDownloadUrl: `/api/personalizacoes/${encodeURIComponent(persisted.persId)}/configuracao-3d?download=1`,
-          configurationFileName: persisted.fileName,
-          attachment: persisted.attachment ?? undefined,
-        };
-      });
+        // 7. Insert Payment into pagamentos (never stores full card data)
+        const pagFormaSelect =
+          paymentMethod === 'pix_demo'
+            ? 'Pix'
+            : paymentMethod === 'credit_card_demo'
+              ? 'Cartao de credito'
+              : undefined;
 
-      // 7. Insert demonstrative Payment into pagamentos (never stores full card data)
-      const pagFormaSelect =
-        paymentMethod === 'pix_demo'
-          ? 'Pix'
-          : paymentMethod === 'credit_card_demo'
-            ? 'Cartao de credito'
-            : undefined;
+        const createdPay = await createRecord('pagamentos', [
+          { aliases: ['title'], value: `${orderCode} · ${paymentLabel}` },
+          { aliases: ['currency', 'valor', 'amount'], value: total },
+          { aliases: ['formadepagamento'], value: pagFormaSelect },
+          { aliases: ['statusdopagamento'], value: 'aprovado' },
+          {
+            aliases: ['provedordopagamento'],
+            value: 'Inside Ecobag',
+          },
+          { aliases: ['referenciadopagamento'], value: `PAY-${orderCode}` },
+          { aliases: ['datadopagamento'], value: nowIso.slice(0, 10) },
+          {
+            aliases: ['obsrvacoes', 'observacoes'],
+            value: JSON.stringify({
+              method: paymentMethod,
+              label: paymentLabel,
+              last4: paymentInfo.last4,
+              installments: paymentInfo.installments,
+              status: paymentInfo.status,
+              paidAt: nowIso,
+              loyaltyCouponCode: validatedCouponCode,
+              discountAmount,
+            }),
+          },
+        ]);
 
-      const createdPay = await createRecord('pagamentos', [
-        { aliases: ['title'], value: `${orderCode} · ${paymentLabel}` },
-        { aliases: ['currency', 'valor', 'amount'], value: total },
-        { aliases: ['formadepagamento'], value: pagFormaSelect },
-        { aliases: ['statusdopagamento'], value: 'aprovado' },
-        {
-          aliases: ['provedordopagamento'],
-          value: 'Inside Ecobag',
-        },
-        { aliases: ['referenciadopagamento'], value: `PAY-${orderCode}` },
-        { aliases: ['datadopagamento'], value: nowIso.slice(0, 10) },
-        {
-          aliases: ['obsrvacoes', 'observacoes'],
-          value: JSON.stringify({
-            method: paymentMethod,
-            label: paymentLabel,
-            last4: paymentInfo.last4,
-            installments: paymentInfo.installments,
-            status: paymentInfo.status,
-            paidAt: nowIso,
-            isDemo: true,
-          }),
-        },
-      ]);
+        createdPayId = getRecordPk(createdPay.record, createdPay.meta);
+        if (createdPayId) {
+          const [payPedidoOk, payClienteOk] = await Promise.all([
+            linkRecordsWithRetry({
+              sourceTable: 'pagamentos',
+              sourceRecordId: createdPayId,
+              targetTable: 'pedidos',
+              targetRecordId: createdOrderId,
+              linkAliasHints: ['pedido', 'pedidos'],
+            }),
+            linkRecordsWithRetry({
+              sourceTable: 'pagamentos',
+              sourceRecordId: createdPayId,
+              targetTable: 'clientes',
+              targetRecordId: customerId,
+              linkAliasHints: ['clientes', 'cliente'],
+            }),
+          ]);
+          if (!payPedidoOk || !payClienteOk) {
+            throw new NocoApiError(
+              'Falha ao vincular o pagamento ao pedido no NocoDB.',
+              502
+            );
+          }
+        }
 
-      const payId = getRecordPk(createdPay.record, createdPay.meta);
-      await tryLinkRecords({
-        sourceTable: 'pagamentos',
-        sourceRecordId: payId,
-        targetTable: 'pedidos',
-        targetRecordId: orderId,
-        linkAliasHints: ['pedido', 'pedidos'],
-      });
-      await tryLinkRecords({
-        sourceTable: 'pagamentos',
-        sourceRecordId: payId,
-        targetTable: 'clientes',
-        targetRecordId: customerId,
-        linkAliasHints: ['clientes', 'cliente'],
-      });
+        // 8. Automatic Digital Loyalty Card progression & ERP/WMS sync
+        const updatedLoyalty = reconcileLoyaltyState({
+          customerId,
+          currentState: currentLoyalty,
+          orders: [
+            ...toLoyaltyCandidatesFromHydrated(priorOrders),
+            {
+              id: createdOrderId,
+              code: orderCode,
+              createdAt: nowIso,
+              orderStatus: mapStepToNocoPedidoStatus(currentStepIndex),
+              paymentStatus: 'Pago',
+              pricingTotal: total,
+              itemsCount: validatedItems.length,
+              loyaltyCouponCode: validatedCouponCode,
+            },
+          ],
+          nowIso,
+        });
 
-      invalidateCustomerCaches(email, customerId);
+        const erpLoyalty = buildErpLoyaltySyncInfo(
+          updatedLoyalty,
+          validatedCouponCode,
+          loyaltyCouponApplied ? loyaltyDiscountAmount : undefined
+        );
+        erpPayload.loyalty = erpLoyalty;
 
-      // 8. Only after order + payment succeed, preserve existing Observacoes & append promo marker
-      if (!existingObs.includes(PROMO_MARKER)) {
-        const nextObs = existingObs.trim()
-          ? `${existingObs.trim()}\n${PROMO_MARKER} (${orderCode})`
-          : `${PROMO_MARKER} (${orderCode})`;
+        // Sync updated loyalty info onto PedidosClientes & Clientes
+        await updateRecord('pedidos', createdOrderId, [
+          {
+            aliases: ['eventosrastreio'],
+            value: {
+              currentStepIndex,
+              timeline,
+              customerSnapshot: { name, email, phone },
+              shippingAddress: savedAddress,
+              pricing: {
+                subtotal,
+                discountAmount,
+                shippingFee,
+                total,
+                firstPurchasePromoApplied: isEligibleFirstPurchase,
+                ...(loyaltyCouponApplied
+                  ? {
+                      loyaltyCouponApplied: true,
+                      loyaltyCouponCode: validatedCouponCode,
+                      loyaltyDiscountAmount,
+                    }
+                  : {}),
+              },
+              payment: paymentInfo,
+              erpPayload: slimErpPayloadForPedidoRow(erpPayload),
+            },
+          },
+          {
+            aliases: ['observacoes'],
+            value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)} · Fidelidade ${updatedLoyalty.activeCard.cardId} (${updatedLoyalty.activeCard.stamps.length}/3 selos)${
+              validatedCouponCode ? ` · Cupom usado: ${validatedCouponCode}` : ''
+            }${
+              updatedLoyalty.availableCoupon
+                ? ` · Cupom liberado: ${updatedLoyalty.availableCoupon.code}`
+                : ''
+            }`,
+          },
+        ]).catch(() => {
+          // Non-fatal: customer ledger in Clientes preserves full source of truth
+        });
+
+        let nextObs = existingObs;
+        if (!nextObs.includes(PROMO_MARKER)) {
+          nextObs = nextObs.trim()
+            ? `${nextObs.trim()}\n${PROMO_MARKER} (${orderCode})`
+            : `${PROMO_MARKER} (${orderCode})`;
+        }
+        nextObs = serializeLoyaltyToObservacoes(nextObs, updatedLoyalty);
         await updateRecord('clientes', customerId, [
           { aliases: ['observacoes', 'obs'], value: nextObs },
         ]);
+
+        invalidateCustomerCaches(email, customerId);
+
+        const updatedCustomer = mapCustomerRow(
+          customerRow,
+          customerMeta,
+          mappedAddresses,
+          true,
+          updatedLoyalty
+        );
+        updatedCustomer.hasUsedFirstPurchasePromo = true;
+
+        const orderResponse = {
+          id: createdOrderId,
+          code: orderCode,
+          customerId,
+          customerSnapshot: { name, email, phone },
+          shippingAddress: savedAddress,
+          items: validatedItems,
+          pricing: {
+            subtotal,
+            discountAmount,
+            shippingFee,
+            total,
+            firstPurchasePromoApplied: isEligibleFirstPurchase,
+            ...(loyaltyCouponApplied
+              ? {
+                  loyaltyCouponApplied: true,
+                  loyaltyCouponCode: validatedCouponCode,
+                  loyaltyDiscountAmount,
+                }
+              : {}),
+          },
+          orderStatus: mapStepToNocoPedidoStatus(currentStepIndex),
+          payment: paymentInfo,
+          currentStepIndex,
+          timeline,
+          isDemonstrativeTracking: true as const,
+          erpPayload,
+          createdAt: nowIso,
+        };
+
+        res.status(201).json({
+          order: orderResponse,
+          customer: updatedCustomer,
+        });
+      } catch (persistErr) {
+        // Atomic rollback of any partial records created during this failed request
+        if (createdPayId) {
+          await deleteRecord('pagamentos', createdPayId).catch(() => {});
+        }
+        for (const pId of createdPersIds) {
+          await deleteRecord('personalizacoes', pId).catch(() => {});
+        }
+        if (createdOrderId) {
+          await deleteRecord('pedidos', createdOrderId).catch(() => {});
+        }
+        throw persistErr;
       }
-
-      const updatedCustomer = mapCustomerRow(
-        customerRow,
-        customerMeta,
-        mappedAddresses,
-        true
-      );
-      updatedCustomer.hasUsedFirstPurchasePromo = true;
-
-      const orderResponse = {
-        id: orderId,
-        code: orderCode,
-        customerId,
-        customerSnapshot: { name, email, phone },
-        shippingAddress: savedAddress,
-        items: validatedItems,
-        pricing: {
-          subtotal,
-          discountAmount,
-          shippingFee,
-          total,
-          firstPurchasePromoApplied: isEligibleFirstPurchase,
-        },
-        payment: paymentInfo,
-        currentStepIndex,
-        timeline,
-        isDemonstrativeTracking: true as const,
-        erpPayload,
-        createdAt: nowIso,
-      };
-
-      res.status(201).json({
-        order: orderResponse,
-        customer: updatedCustomer,
-      });
     } catch (err) {
       next(err);
     }

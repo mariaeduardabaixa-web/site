@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Award,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -43,11 +44,13 @@ import {
   OrderTimelineEntry,
 } from '../types';
 import { BrandLogo } from './BrandLogo';
+import { LoyaltyCard } from './LoyaltyCard';
 
 export type AccountTab =
   | 'profile'
   | 'addresses'
   | 'orders'
+  | 'loyalty'
   | 'support';
 
 interface AccountPageProps {
@@ -202,6 +205,44 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
   const selectedOrder =
     orders.find((o) => o.id === selectedOrderId) ?? orders[0] ?? null;
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (highlightedOrderId) {
+      setSelectedOrderId(highlightedOrderId);
+    }
+  }, [highlightedOrderId]);
+
+  // Synchronize loyalty card state from NocoDB when viewing Account Area
+  useEffect(() => {
+    if (!customer?.id && !customer?.email) return;
+    let cancelled = false;
+    apiClient
+      .getLoyalty(customer.id, customer.email)
+      .then(({ loyalty }) => {
+        if (cancelled) return;
+        const currentSerialized = JSON.stringify(customer.loyalty ?? null);
+        const nextSerialized = JSON.stringify(loyalty);
+        if (currentSerialized !== nextSerialized) {
+          const updated = storageService.upsertCustomer({
+            ...customer,
+            loyalty,
+          });
+          onCustomerChange(updated);
+        }
+      })
+      .catch(() => {
+        // Preserves cached loyalty if backend is unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Sync when customer identity or order count changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customer?.id, customer?.email, orders.length]);
 
   // Keep inspected step synced with current active step when changing selected order
   useEffect(() => {
@@ -552,6 +593,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     Icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'orders', label: 'Meus pedidos', Icon: Package },
+    { id: 'loyalty', label: 'Meu Cartão Fidelidade', Icon: Award },
     { id: 'profile', label: 'Meu perfil', Icon: User },
     { id: 'addresses', label: 'Meus endereços', Icon: MapPin },
     {
@@ -869,6 +911,11 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                               <p className="font-mono text-[#5A606B]">
                                 CEP {addr.cep}
                               </p>
+                              {addr.reference && (
+                                <p className="text-[#5A606B]">
+                                  Ref.: {addr.reference}
+                                </p>
+                              )}
                             </div>
                             <button
                               type="button"
@@ -960,8 +1007,24 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 </section>
               )}
 
+              {tab === 'loyalty' && (
+                <LoyaltyCard
+                  customerId={customer.id}
+                  customerName={customer.name}
+                  loyalty={customer.loyalty}
+                  onStartPersonalize={onStartPersonalize}
+                />
+              )}
+
               {tab === 'orders' && (
                 <section className="space-y-6">
+                  <LoyaltyCard
+                    compact
+                    customerId={customer.id}
+                    customerName={customer.name}
+                    loyalty={customer.loyalty}
+                    onOpenFullCard={() => setTab('loyalty')}
+                  />
                   {orders.length === 0 ? (
                     <div className="rounded-xl bg-white border border-[#DBD6BE]/80 p-10 text-center space-y-3">
                       <ShoppingBag className="w-8 h-8 text-[#536895] mx-auto" />
@@ -1616,7 +1679,8 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                 <div className="rounded-xl bg-[#FAF8F4] border border-[#DBD6BE]/70 divide-y divide-[#DBD6BE]/50">
                                   {selectedOrder.items.map((item, idx) => {
                                     const sizeSpec =
-                                      BAG_SIZES[item.configuration.size];
+                                      BAG_SIZES[item.configuration?.size] ??
+                                      BAG_SIZES.M;
                                     const itemPreview = getItemPreviewUrl(
                                       selectedOrder,
                                       idx
@@ -1699,6 +1763,12 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                       <span className="font-mono">
                                         {selectedOrder.shippingAddress.cep}
                                       </span>
+                                      {selectedOrder.shippingAddress.reference && (
+                                        <>
+                                          <br />
+                                          Ref.: {selectedOrder.shippingAddress.reference}
+                                        </>
+                                      )}
                                     </p>
                                   </div>
 
@@ -1733,7 +1803,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
                                     <div className="flex justify-between">
                                       <span className="text-[#5A606B]">
-                                        Desconto aplicado
+                                        {selectedOrder.pricing.loyaltyCouponApplied
+                                          ? `Cupom fidelidade (-20%${
+                                              selectedOrder.pricing.loyaltyCouponCode
+                                                ? ` · ${selectedOrder.pricing.loyaltyCouponCode}`
+                                                : ''
+                                            })`
+                                          : 'Desconto aplicado'}
                                       </span>
                                       <span className="font-mono tabular-nums text-[#536895]">
                                         {selectedOrder.pricing.discountAmount >
@@ -1743,16 +1819,18 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                       </span>
                                     </div>
 
-                                    <div className="flex justify-between">
-                                      <span className="text-[#5A606B]">
-                                        Frete
-                                      </span>
-                                      <span className="font-mono tabular-nums text-[#181A1F]">
-                                        {formatBRL(
-                                          selectedOrder.pricing.shippingFee ?? 0
-                                        )}
-                                      </span>
-                                    </div>
+                                    {(selectedOrder.pricing.shippingFee ?? 0) > 0 && (
+                                      <div className="flex justify-between">
+                                        <span className="text-[#5A606B]">
+                                          Frete
+                                        </span>
+                                        <span className="font-mono tabular-nums text-[#181A1F]">
+                                          {formatBRL(
+                                            selectedOrder.pricing.shippingFee ?? 0
+                                          )}
+                                        </span>
+                                      </div>
+                                    )}
 
                                     <div className="flex justify-between items-baseline pt-2.5 border-t border-[#DBD6BE]/70">
                                       <span className="text-sm font-semibold text-[#181A1F]">
