@@ -15,11 +15,14 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { BAG_SIZES, formatBRL } from '../data/catalog';
+import { ApiClientError, apiClient, isNocoNotConfiguredError } from '../services/apiClient';
 import {
-  ApiClientError,
-  apiClient,
-  isNocoNotConfiguredError,
-} from '../services/apiClient';
+  formatCepMask,
+  lookupCepByDigits,
+  normalizeBrazilianUf,
+  sanitizeCepDigits,
+  VALID_BRAZILIAN_UFS,
+} from '../services/cepService';
 import { reconcileLoyaltyState } from '../services/loyaltyService';
 import { calculateOrderPricing } from '../services/promotionService';
 import { storageService } from '../services/storageService';
@@ -32,22 +35,8 @@ import {
 } from '../types';
 import { BrandLogo } from './BrandLogo';
 
-const VALID_BRAZILIAN_UFS = new Set([
-  'AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO',
-  'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI',
-  'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
-]);
-
 function makeIdempotencyKey(): string {
   return `ch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function formatCepMask(value: string): string {
-  const digits = value.replace(/\D/g, '').slice(0, 8);
-  if (digits.length > 5) {
-    return `${digits.slice(0, 5)}-${digits.slice(5)}`;
-  }
-  return digits;
 }
 
 interface CheckoutPageProps {
@@ -92,7 +81,9 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     defaultAddr?.neighborhood ?? ''
   );
   const [city, setCity] = useState(defaultAddr?.city ?? '');
-  const [stateUf, setStateUf] = useState(defaultAddr?.state ?? '');
+  const [stateUf, setStateUf] = useState(
+    normalizeBrazilianUf(defaultAddr?.state ?? '')
+  );
   const [cepLookupState, setCepLookupState] = useState<
     'idle' | 'loading' | 'success' | 'not_found' | 'error'
   >('idle');
@@ -101,6 +92,8 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     defaultAddr?.cep ? defaultAddr.cep.replace(/\D/g, '') : ''
   );
   const cepAbortRef = useRef<AbortController | null>(null);
+  const cepDebounceRef = useRef<number | null>(null);
+  const cepInputRef = useRef<HTMLInputElement | null>(null);
   const numberInputRef = useRef<HTMLInputElement | null>(null);
 
   // Payment state (never stores full card data)
@@ -195,108 +188,98 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     reference: reference.trim() || undefined,
     neighborhood,
     city,
-    state: stateUf.trim().toUpperCase(),
+    state: normalizeBrazilianUf(stateUf),
     isDefault: true,
   };
 
   useEffect(() => {
+    if (!customer) return;
+    setName((prev) => prev || customer.name || '');
+    setEmail((prev) => prev || customer.email || '');
+    setPhone((prev) => prev || customer.phone || '');
+    const addr =
+      customer.addresses.find((a) => a.isDefault) ?? customer.addresses[0];
+    if (addr && !cep.trim() && !street.trim() && !city.trim()) {
+      const masked = formatCepMask(addr.cep);
+      lastQueriedCepRef.current = masked.replace(/\D/g, '');
+      setCep(masked);
+      setStreet(addr.street);
+      setNumber(addr.number);
+      setComplement(addr.complement ?? '');
+      setReference(addr.reference ?? '');
+      setNeighborhood(addr.neighborhood);
+      setCity(addr.city);
+      setStateUf(normalizeBrazilianUf(addr.state));
+    }
+    // Sync only when customer profile arrives asynchronously without overwriting edits
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customer?.id]);
+
+  useEffect(() => {
     return () => {
+      if (cepDebounceRef.current !== null) {
+        window.clearTimeout(cepDebounceRef.current);
+      }
       cepAbortRef.current?.abort();
     };
   }, []);
 
   const lookupCepAddress = async (cepDigits: string) => {
+    const cleanDigits = sanitizeCepDigits(cepDigits);
+    if (cleanDigits.length !== 8) return;
+
+    if (cepDebounceRef.current !== null) {
+      window.clearTimeout(cepDebounceRef.current);
+      cepDebounceRef.current = null;
+    }
+
     cepAbortRef.current?.abort();
     const controller = new AbortController();
     cepAbortRef.current = controller;
-    lastQueriedCepRef.current = cepDigits;
+    lastQueriedCepRef.current = cleanDigits;
 
     setCepLookupState('loading');
     setCepFeedback(null);
 
-    const applyResolvedAddress = (resolved: {
-      street: string;
-      neighborhood: string;
-      city: string;
-      state: string;
-    }) => {
-      setStreet(resolved.street || '');
-      setNeighborhood(resolved.neighborhood || '');
-      setCity(resolved.city || '');
-      setStateUf((resolved.state || '').toUpperCase());
-      setCepLookupState('success');
-      if (!resolved.street && !resolved.neighborhood) {
-        setCepFeedback(
-          'CEP encontrado. Complete rua e bairro manualmente e informe o número.'
-        );
-      } else {
-        setCepFeedback(null);
-      }
-      if (!number.trim()) {
-        window.requestAnimationFrame(() => {
-          numberInputRef.current?.focus();
-        });
-      }
-    };
-
     try {
-      const res = await apiClient.lookupCep(cepDigits, controller.signal);
+      const result = await lookupCepByDigits(cleanDigits, controller.signal);
       if (controller.signal.aborted) return;
-      applyResolvedAddress(res);
-      return;
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      if (err instanceof DOMException && err.name === 'AbortError') return;
 
-      if (err instanceof ApiClientError && err.status === 404) {
-        setCepLookupState('not_found');
-        setCepFeedback(
-          'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.'
-        );
+      if (result.status === 'success') {
+        const resolved = result.data;
+        setStreet(resolved.street || '');
+        setNeighborhood(resolved.neighborhood || '');
+        setCity(resolved.city || '');
+        setStateUf(normalizeBrazilianUf(resolved.state));
+        setCepLookupState('success');
+        if (!resolved.street && !resolved.neighborhood) {
+          setCepFeedback(
+            'CEP encontrado. Complete rua e bairro manualmente e informe o número.'
+          );
+        } else {
+          setCepFeedback(null);
+        }
+        if (!number.trim()) {
+          window.requestAnimationFrame(() => {
+            numberInputRef.current?.focus();
+          });
+        }
         return;
       }
 
-      // Se a rota backend falhar por rede, tenta ViaCEP diretamente antes de cair no preenchimento manual
-      if (
-        err instanceof ApiClientError &&
-        err.code === 'NETWORK_ERROR'
-      ) {
-        try {
-          const directRes = await fetch(
-            `https://viacep.com.br/ws/${cepDigits}/json/`,
-            { signal: controller.signal }
-          );
-          if (directRes.ok) {
-            const directData = (await directRes.json()) as {
-              logradouro?: string;
-              bairro?: string;
-              localidade?: string;
-              uf?: string;
-              erro?: boolean | string;
-            };
-            if (controller.signal.aborted) return;
-            if (directData?.erro === true || directData?.erro === 'true') {
-              setCepLookupState('not_found');
-              setCepFeedback(
-                'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.'
-              );
-              return;
-            }
-            if (directData?.localidade && directData?.uf) {
-              applyResolvedAddress({
-                street: directData.logradouro ?? '',
-                neighborhood: directData.bairro ?? '',
-                city: directData.localidade,
-                state: directData.uf,
-              });
-              return;
-            }
-          }
-        } catch {
-          if (controller.signal.aborted) return;
-        }
+      if (result.status === 'not_found') {
+        setCepLookupState('not_found');
+        setCepFeedback(result.message);
+        return;
       }
 
+      lastQueriedCepRef.current = '';
+      setCepLookupState('error');
+      setCepFeedback(result.message);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      lastQueriedCepRef.current = '';
       setCepLookupState('error');
       setCepFeedback(
         'Não foi possível consultar o CEP no momento. Você pode preencher o endereço manualmente.'
@@ -304,10 +287,30 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
   };
 
-  const handleCepChange = (rawValue: string) => {
-    const masked = formatCepMask(rawValue);
+  const handleCepChange = (
+    rawValue: string,
+    options?: { immediate?: boolean; isBackspace?: boolean }
+  ) => {
+    if (cepDebounceRef.current !== null) {
+      window.clearTimeout(cepDebounceRef.current);
+      cepDebounceRef.current = null;
+    }
+    if (formError) setFormError(null);
+
+    let digits = sanitizeCepDigits(rawValue);
+    if (
+      options?.isBackspace &&
+      cep.includes('-') &&
+      !rawValue.includes('-') &&
+      digits.length >= 5 &&
+      digits === sanitizeCepDigits(cep)
+    ) {
+      digits = digits.slice(0, 4) + digits.slice(5);
+    }
+
+    const masked = formatCepMask(digits);
     setCep(masked);
-    const digits = masked.replace(/\D/g, '');
+
     if (digits.length < 8) {
       cepAbortRef.current?.abort();
       lastQueriedCepRef.current = '';
@@ -315,8 +318,16 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       setCepFeedback(null);
       return;
     }
+
     if (digits !== lastQueriedCepRef.current) {
-      void lookupCepAddress(digits);
+      if (options?.immediate) {
+        void lookupCepAddress(digits);
+      } else {
+        cepDebounceRef.current = window.setTimeout(() => {
+          cepDebounceRef.current = null;
+          void lookupCepAddress(digits);
+        }, 120);
+      }
     }
   };
 
@@ -386,7 +397,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         setReference(addr.reference ?? '');
         setNeighborhood(addr.neighborhood);
         setCity(addr.city);
-        setStateUf(addr.state);
+        setStateUf(normalizeBrazilianUf(addr.state));
         setCepLookupState('idle');
         setCepFeedback(null);
       }
@@ -420,19 +431,93 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       return;
     }
 
-    const cepDigits = cep.replace(/\D/g, '');
-    const normalizedUf = stateUf.trim().toUpperCase();
+    if (cepDebounceRef.current !== null) {
+      window.clearTimeout(cepDebounceRef.current);
+      cepDebounceRef.current = null;
+    }
+
+    const rawCepValue = cepInputRef.current?.value ?? cep;
+    const cepDigits = sanitizeCepDigits(rawCepValue);
+    let resolvedStreet = street.trim();
+    let resolvedNeighborhood = neighborhood.trim();
+    let resolvedCity = city.trim();
+    let normalizedUf = normalizeBrazilianUf(stateUf);
+
+    if (cepDigits.length !== 8) {
+      setFormError('Informe um CEP válido com 8 dígitos (ex: 01310-100).');
+      cepInputRef.current?.focus();
+      return;
+    }
+
+    const maskedCep = formatCepMask(cepDigits);
+    if (cep !== maskedCep) {
+      setCep(maskedCep);
+    }
+
+    // Se o CEP tem 8 dígitos mas a consulta ViaCEP ainda está em andamento ou não preencheu os campos, conclui a busca antes de validar
+    const cepChangedWithoutLookup = lastQueriedCepRef.current !== cepDigits;
     if (
-      cepDigits.length !== 8 ||
-      !street.trim() ||
-      !number.trim() ||
-      !neighborhood.trim() ||
-      !city.trim() ||
-      !VALID_BRAZILIAN_UFS.has(normalizedUf)
+      cepLookupState === 'loading' ||
+      (cepLookupState !== 'not_found' &&
+        (cepChangedWithoutLookup ||
+          !resolvedCity ||
+          !VALID_BRAZILIAN_UFS.has(normalizedUf) ||
+          !resolvedStreet))
     ) {
-      setFormError(
-        'Preencha corretamente todo o endereço de entrega (CEP com 8 dígitos e UF brasileira válida, ex: SP).'
-      );
+      cepAbortRef.current?.abort();
+      setIsSubmitting(true);
+      try {
+        const cepResult = await lookupCepByDigits(cepDigits);
+        if (cepResult.status === 'success') {
+          resolvedStreet =
+            (cepChangedWithoutLookup
+              ? cepResult.data.street.trim() || resolvedStreet
+              : resolvedStreet || cepResult.data.street.trim());
+          resolvedNeighborhood =
+            (cepChangedWithoutLookup
+              ? cepResult.data.neighborhood.trim() || resolvedNeighborhood
+              : resolvedNeighborhood || cepResult.data.neighborhood.trim());
+          resolvedCity =
+            (cepChangedWithoutLookup
+              ? cepResult.data.city.trim() || resolvedCity
+              : resolvedCity || cepResult.data.city.trim());
+          const fetchedUf = normalizeBrazilianUf(cepResult.data.state);
+          normalizedUf =
+            cepChangedWithoutLookup && VALID_BRAZILIAN_UFS.has(fetchedUf)
+              ? fetchedUf
+              : VALID_BRAZILIAN_UFS.has(normalizedUf)
+                ? normalizedUf
+                : fetchedUf;
+
+          setStreet(resolvedStreet);
+          setNeighborhood(resolvedNeighborhood);
+          setCity(resolvedCity);
+          setStateUf(normalizedUf);
+          setCepLookupState('success');
+          lastQueriedCepRef.current = cepDigits;
+        }
+      } catch {
+        // Mantém os valores informados no formulário caso a consulta falhe
+      } finally {
+        setIsSubmitting(false);
+      }
+    }
+
+    if (!VALID_BRAZILIAN_UFS.has(normalizedUf)) {
+      setFormError('Informe uma UF brasileira válida com 2 letras (ex: SP).');
+      return;
+    }
+    if (!resolvedCity) {
+      setFormError('Informe a cidade do endereço de entrega.');
+      return;
+    }
+    if (!resolvedStreet) {
+      setFormError('Informe a rua ou avenida do endereço de entrega.');
+      return;
+    }
+    if (!number.trim()) {
+      setFormError('Informe o número da residência para entrega.');
+      numberInputRef.current?.focus();
       return;
     }
 
@@ -445,6 +530,19 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       return;
     }
 
+    const normalizedAddressPayload = {
+      label: currentAddress.label,
+      cep: formatCepMask(cepDigits),
+      street: resolvedStreet,
+      number: number.trim(),
+      complement: complement.trim() || undefined,
+      reference: reference.trim() || undefined,
+      neighborhood: resolvedNeighborhood,
+      city: resolvedCity,
+      state: normalizedUf,
+      isDefault: currentAddress.isDefault,
+    };
+
     setIsSubmitting(true);
     try {
       const response = await apiClient.createOrder({
@@ -454,18 +552,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
           phone: cleanPhone,
           savedForFuture: saveForFuture,
         },
-        shippingAddress: {
-          label: currentAddress.label,
-          cep: currentAddress.cep,
-          street: currentAddress.street.trim(),
-          number: currentAddress.number.trim(),
-          complement: currentAddress.complement?.trim(),
-          reference: reference.trim() || undefined,
-          neighborhood: currentAddress.neighborhood.trim(),
-          city: currentAddress.city.trim(),
-          state: normalizedUf,
-          isDefault: currentAddress.isDefault,
-        },
+        shippingAddress: normalizedAddressPayload,
         items,
         payment: {
           method: paymentMethod,
@@ -649,6 +736,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-8 sm:py-10">
         <form
           onSubmit={handleConfirmOrder}
+          noValidate
           className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
         >
           {/* Coluna Esquerda: Cadastro/Login, Endereço e Pagamento */}
@@ -801,12 +889,33 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   </label>
                   <div className="relative">
                     <input
+                      ref={cepInputRef}
                       type="text"
+                      name="cep"
+                      autoComplete="postal-code"
                       inputMode="numeric"
                       required
-                      maxLength={9}
                       value={cep}
-                      onChange={(e) => handleCepChange(e.target.value)}
+                      onChange={(e) => {
+                        const native = e.nativeEvent as InputEvent | undefined;
+                        handleCepChange(e.target.value, {
+                          isBackspace: native?.inputType === 'deleteContentBackward',
+                        });
+                      }}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData?.getData('text') ?? '';
+                        const pastedDigits = pasted.replace(/\D/g, '');
+                        if (pastedDigits.length === 8) {
+                          e.preventDefault();
+                          handleCepChange(pastedDigits, { immediate: true });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const digits = sanitizeCepDigits(e.target.value);
+                        if (digits.length === 8) {
+                          handleCepChange(digits, { immediate: true });
+                        }
+                      }}
                       placeholder="00000-000"
                       className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 pr-8 text-sm font-mono focus:outline-none focus:border-[#536895]"
                     />
@@ -833,7 +942,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                 </div>
 
                 {cepFeedback && (
-                  <div className="sm:col-span-6 -mt-1">
+                  <div className="sm:col-span-6 -mt-1 flex flex-wrap items-center gap-2">
                     <p
                       role={cepLookupState === 'not_found' ? 'alert' : undefined}
                       className={`text-xs ${
@@ -844,6 +953,15 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     >
                       {cepFeedback}
                     </p>
+                    {cepLookupState === 'error' && sanitizeCepDigits(cep).length === 8 && (
+                      <button
+                        type="button"
+                        onClick={() => void lookupCepAddress(cep)}
+                        className="text-xs font-semibold text-[#536895] hover:underline"
+                      >
+                        Tentar consultar novamente
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -888,11 +1006,11 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-[#5A606B] mb-1">
-                    Bairro *
+                    Bairro
                   </label>
                   <input
                     type="text"
-                    required
+                    name="neighborhood"
                     value={neighborhood}
                     onChange={(e) => setNeighborhood(e.target.value)}
                     placeholder="Bela Vista"
@@ -905,6 +1023,8 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="city"
+                    autoComplete="address-level2"
                     required
                     value={city}
                     onChange={(e) => setCity(e.target.value)}
@@ -918,10 +1038,24 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="state"
+                    autoComplete="address-level1"
                     required
-                    maxLength={2}
                     value={stateUf}
-                    onChange={(e) => setStateUf(e.target.value.toUpperCase())}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val.trim().length > 2) {
+                        const normalized = normalizeBrazilianUf(val);
+                        setStateUf(
+                          VALID_BRAZILIAN_UFS.has(normalized)
+                            ? normalized
+                            : val.toUpperCase()
+                        );
+                      } else {
+                        setStateUf(val.toUpperCase());
+                      }
+                    }}
+                    onBlur={() => setStateUf((prev) => normalizeBrazilianUf(prev))}
                     placeholder="SP"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm uppercase focus:outline-none focus:border-[#536895]"
                   />

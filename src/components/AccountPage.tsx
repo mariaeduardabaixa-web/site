@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Loader2,
   LogOut,
   MapPin,
   MessageSquareWarning,
@@ -30,6 +31,13 @@ import {
   apiClient,
   isNocoNotConfiguredError,
 } from '../services/apiClient';
+import {
+  formatCepMask,
+  lookupCepByDigits,
+  normalizeBrazilianUf,
+  sanitizeCepDigits,
+  VALID_BRAZILIAN_UFS,
+} from '../services/cepService';
 import {
   canCustomerConfirmDelivery,
   getOrderCurrentStatus,
@@ -171,9 +179,20 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   const [newCep, setNewCep] = useState('');
   const [newStreet, setNewStreet] = useState('');
   const [newNumber, setNewNumber] = useState('');
+  const [newComplement, setNewComplement] = useState('');
   const [newNeighborhood, setNewNeighborhood] = useState('');
   const [newCity, setNewCity] = useState('');
   const [newState, setNewState] = useState('');
+  const [newCepLookupState, setNewCepLookupState] = useState<
+    'idle' | 'loading' | 'success' | 'not_found' | 'error'
+  >('idle');
+  const [newCepFeedback, setNewCepFeedback] = useState<string | null>(null);
+  const [newAddressError, setNewAddressError] = useState<string | null>(null);
+  const newLastQueriedCepRef = useRef('');
+  const newCepAbortRef = useRef<AbortController | null>(null);
+  const newCepDebounceRef = useRef<number | null>(null);
+  const newCepInputRef = useRef<HTMLInputElement | null>(null);
+  const newNumberInputRef = useRef<HTMLInputElement | null>(null);
 
   // Support / Complaint form
   const [ticketOrderCode, setTicketOrderCode] = useState(
@@ -387,21 +406,226 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     window.setTimeout(() => setProfileSaved(false), 2200);
   };
 
+  useEffect(() => {
+    return () => {
+      if (newCepDebounceRef.current !== null) {
+        window.clearTimeout(newCepDebounceRef.current);
+      }
+      newCepAbortRef.current?.abort();
+    };
+  }, []);
+
+  const lookupNewAddressCep = async (rawCep: string) => {
+    const digits = sanitizeCepDigits(rawCep);
+    if (digits.length !== 8) return;
+
+    if (newCepDebounceRef.current !== null) {
+      window.clearTimeout(newCepDebounceRef.current);
+      newCepDebounceRef.current = null;
+    }
+
+    newCepAbortRef.current?.abort();
+    const controller = new AbortController();
+    newCepAbortRef.current = controller;
+    newLastQueriedCepRef.current = digits;
+
+    setNewCepLookupState('loading');
+    setNewCepFeedback(null);
+
+    try {
+      const result = await lookupCepByDigits(digits, controller.signal);
+      if (controller.signal.aborted) return;
+
+      if (result.status === 'success') {
+        const resolved = result.data;
+        setNewStreet(resolved.street || '');
+        setNewNeighborhood(resolved.neighborhood || '');
+        setNewCity(resolved.city || '');
+        setNewState(normalizeBrazilianUf(resolved.state));
+        setNewCepLookupState('success');
+        if (!resolved.street && !resolved.neighborhood) {
+          setNewCepFeedback(
+            'CEP encontrado. Complete rua e bairro manualmente e informe o número.'
+          );
+        } else {
+          setNewCepFeedback(null);
+        }
+        if (!newNumber.trim()) {
+          window.requestAnimationFrame(() => {
+            newNumberInputRef.current?.focus();
+          });
+        }
+        return;
+      }
+
+      if (result.status === 'not_found') {
+        setNewCepLookupState('not_found');
+        setNewCepFeedback(result.message);
+        return;
+      }
+
+      newLastQueriedCepRef.current = '';
+      setNewCepLookupState('error');
+      setNewCepFeedback(result.message);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      newLastQueriedCepRef.current = '';
+      setNewCepLookupState('error');
+      setNewCepFeedback(
+        'Não foi possível consultar o CEP no momento. Você pode preencher o endereço manualmente.'
+      );
+    }
+  };
+
+  const handleNewCepChange = (
+    rawValue: string,
+    options?: { immediate?: boolean; isBackspace?: boolean }
+  ) => {
+    if (newCepDebounceRef.current !== null) {
+      window.clearTimeout(newCepDebounceRef.current);
+      newCepDebounceRef.current = null;
+    }
+    if (newAddressError) setNewAddressError(null);
+
+    let digits = sanitizeCepDigits(rawValue);
+    if (
+      options?.isBackspace &&
+      newCep.includes('-') &&
+      !rawValue.includes('-') &&
+      digits.length >= 5 &&
+      digits === sanitizeCepDigits(newCep)
+    ) {
+      digits = digits.slice(0, 4) + digits.slice(5);
+    }
+
+    const masked = formatCepMask(digits);
+    setNewCep(masked);
+
+    if (digits.length < 8) {
+      newCepAbortRef.current?.abort();
+      newLastQueriedCepRef.current = '';
+      setNewCepLookupState('idle');
+      setNewCepFeedback(null);
+      return;
+    }
+
+    if (digits !== newLastQueriedCepRef.current) {
+      if (options?.immediate) {
+        void lookupNewAddressCep(digits);
+      } else {
+        newCepDebounceRef.current = window.setTimeout(() => {
+          newCepDebounceRef.current = null;
+          void lookupNewAddressCep(digits);
+        }, 120);
+      }
+    }
+  };
+
   const handleAddAddress = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customer || !newCep.trim() || !newStreet.trim()) return;
+    setNewAddressError(null);
+    if (!customer) return;
+
+    if (newCepDebounceRef.current !== null) {
+      window.clearTimeout(newCepDebounceRef.current);
+      newCepDebounceRef.current = null;
+    }
+
+    const rawNewCepValue = newCepInputRef.current?.value ?? newCep;
+    const cleanDigits = sanitizeCepDigits(rawNewCepValue);
+    if (cleanDigits.length !== 8) {
+      setNewAddressError('Informe um CEP válido com 8 dígitos (ex: 01310-100).');
+      newCepInputRef.current?.focus();
+      return;
+    }
+
+    const maskedNewCep = formatCepMask(cleanDigits);
+    if (newCep !== maskedNewCep) {
+      setNewCep(maskedNewCep);
+    }
+
+    let resolvedStreet = newStreet.trim();
+    let resolvedNeighborhood = newNeighborhood.trim();
+    let resolvedCity = newCity.trim();
+    let normalizedUf = normalizeBrazilianUf(newState);
+
+    const cepChangedWithoutLookup = newLastQueriedCepRef.current !== cleanDigits;
+    if (
+      newCepLookupState === 'loading' ||
+      (newCepLookupState !== 'not_found' &&
+        (cepChangedWithoutLookup ||
+          !resolvedCity ||
+          !VALID_BRAZILIAN_UFS.has(normalizedUf) ||
+          !resolvedStreet))
+    ) {
+      newCepAbortRef.current?.abort();
+      try {
+        const cepRes = await lookupCepByDigits(cleanDigits);
+        if (cepRes.status === 'success') {
+          resolvedStreet =
+            (cepChangedWithoutLookup
+              ? cepRes.data.street.trim() || resolvedStreet
+              : resolvedStreet || cepRes.data.street.trim());
+          resolvedNeighborhood =
+            (cepChangedWithoutLookup
+              ? cepRes.data.neighborhood.trim() || resolvedNeighborhood
+              : resolvedNeighborhood || cepRes.data.neighborhood.trim());
+          resolvedCity =
+            (cepChangedWithoutLookup
+              ? cepRes.data.city.trim() || resolvedCity
+              : resolvedCity || cepRes.data.city.trim());
+          const fetchedUf = normalizeBrazilianUf(cepRes.data.state);
+          normalizedUf =
+            cepChangedWithoutLookup && VALID_BRAZILIAN_UFS.has(fetchedUf)
+              ? fetchedUf
+              : VALID_BRAZILIAN_UFS.has(normalizedUf)
+                ? normalizedUf
+                : fetchedUf;
+          setNewStreet(resolvedStreet);
+          setNewNeighborhood(resolvedNeighborhood);
+          setNewCity(resolvedCity);
+          setNewState(normalizedUf);
+          setNewCepLookupState('success');
+          newLastQueriedCepRef.current = cleanDigits;
+        }
+      } catch {
+        // Mantém os dados preenchidos no formulário
+      }
+    }
+
+    if (!VALID_BRAZILIAN_UFS.has(normalizedUf)) {
+      setNewAddressError('Informe uma UF brasileira válida com 2 letras (ex: SP).');
+      return;
+    }
+    if (!resolvedCity) {
+      setNewAddressError('Informe a cidade do endereço.');
+      return;
+    }
+    if (!resolvedStreet) {
+      setNewAddressError('Informe a rua ou avenida do endereço.');
+      return;
+    }
+    if (!newNumber.trim()) {
+      setNewAddressError('Informe o número da residência.');
+      newNumberInputRef.current?.focus();
+      return;
+    }
+
+    const formattedCep = formatCepMask(cleanDigits);
 
     try {
       const res = await apiClient.createAddress({
         customerId: customer.id,
         customerEmail: customer.email,
         label: newLabel.trim() || 'Endereço',
-        cep: newCep.trim(),
-        street: newStreet.trim(),
+        cep: formattedCep,
+        street: resolvedStreet,
         number: newNumber.trim(),
-        neighborhood: newNeighborhood.trim(),
-        city: newCity.trim(),
-        state: newState.trim().toUpperCase(),
+        complement: newComplement.trim() || undefined,
+        neighborhood: resolvedNeighborhood,
+        city: resolvedCity,
+        state: normalizedUf,
         isDefault: customer.addresses.length === 0,
       });
       const updated = storageService.saveCustomerAddress(
@@ -411,17 +635,23 @@ export const AccountPage: React.FC<AccountPageProps> = ({
       if (updated) onCustomerChange(updated);
     } catch (err) {
       if (!isNocoNotConfiguredError(err)) {
+        setNewAddressError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível salvar o endereço no momento.'
+        );
         return;
       }
       const addr: Address = {
         id: `addr-${Date.now()}`,
         label: newLabel.trim() || 'Endereço',
-        cep: newCep.trim(),
-        street: newStreet.trim(),
+        cep: formattedCep,
+        street: resolvedStreet,
         number: newNumber.trim(),
-        neighborhood: newNeighborhood.trim(),
-        city: newCity.trim(),
-        state: newState.trim().toUpperCase(),
+        complement: newComplement.trim() || undefined,
+        neighborhood: resolvedNeighborhood,
+        city: resolvedCity,
+        state: normalizedUf,
         isDefault: customer.addresses.length === 0,
       };
       const updated = storageService.saveCustomerAddress(customer.id, addr);
@@ -431,9 +661,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     setNewCep('');
     setNewStreet('');
     setNewNumber('');
+    setNewComplement('');
     setNewNeighborhood('');
     setNewCity('');
     setNewState('');
+    newLastQueriedCepRef.current = '';
+    setNewCepLookupState('idle');
+    setNewCepFeedback(null);
   };
 
   const handleDeleteAddress = async (addrId: string) => {
@@ -933,12 +1167,21 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
                   <form
                     onSubmit={handleAddAddress}
+                    noValidate
                     className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-4"
                   >
-                    <h2 className="text-base font-semibold text-[#181A1F] flex items-center gap-2">
-                      <Plus className="w-4 h-4 text-[#536895]" />
-                      Adicionar novo endereço
-                    </h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-base font-semibold text-[#181A1F] flex items-center gap-2">
+                        <Plus className="w-4 h-4 text-[#536895]" />
+                        Adicionar novo endereço
+                      </h2>
+                      {newCepLookupState === 'loading' && (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#536895]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Consultando CEP...</span>
+                        </span>
+                      )}
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
                       <input
                         type="text"
@@ -947,23 +1190,102 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         placeholder="Apelido (Casa, Trabalho)"
                         className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
+                      <div className="sm:col-span-2 relative">
+                        <input
+                          ref={newCepInputRef}
+                          type="text"
+                          name="cep"
+                          autoComplete="postal-code"
+                          inputMode="numeric"
+                          required
+                          value={newCep}
+                          onChange={(e) => {
+                            const native = e.nativeEvent as InputEvent | undefined;
+                            handleNewCepChange(e.target.value, {
+                              isBackspace:
+                                native?.inputType === 'deleteContentBackward',
+                            });
+                          }}
+                          onPaste={(e) => {
+                            const pasted =
+                              e.clipboardData?.getData('text') ?? '';
+                            const pastedDigits = pasted.replace(/\D/g, '');
+                            if (pastedDigits.length === 8) {
+                              e.preventDefault();
+                              handleNewCepChange(pastedDigits, {
+                                immediate: true,
+                              });
+                            }
+                          }}
+                          onBlur={(e) => {
+                            const digits = sanitizeCepDigits(e.target.value);
+                            if (digits.length === 8) {
+                              handleNewCepChange(digits, { immediate: true });
+                            }
+                          }}
+                          placeholder="CEP * (00000-000)"
+                          className="w-full rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 pr-7 text-xs font-mono focus:outline-none focus:border-[#536895]"
+                        />
+                        {newCepLookupState === 'loading' && (
+                          <Loader2
+                            aria-hidden="true"
+                            className="w-3.5 h-3.5 text-[#536895] animate-spin absolute right-2.5 top-1/2 -translate-y-1/2"
+                          />
+                        )}
+                      </div>
                       <input
                         type="text"
-                        required
-                        value={newCep}
-                        onChange={(e) => setNewCep(e.target.value)}
-                        placeholder="CEP *"
-                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#536895]"
-                      />
-                      <input
-                        type="text"
+                        name="state"
+                        autoComplete="address-level1"
                         required
                         value={newState}
-                        maxLength={2}
-                        onChange={(e) => setNewState(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val.trim().length > 2) {
+                            const normalized = normalizeBrazilianUf(val);
+                            setNewState(
+                              VALID_BRAZILIAN_UFS.has(normalized)
+                                ? normalized
+                                : val.toUpperCase()
+                            );
+                          } else {
+                            setNewState(val.toUpperCase());
+                          }
+                        }}
+                        onBlur={() =>
+                          setNewState((prev) => normalizeBrazilianUf(prev))
+                        }
                         placeholder="UF *"
                         className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs uppercase focus:outline-none focus:border-[#536895]"
                       />
+
+                      {newCepFeedback && (
+                        <div className="sm:col-span-6 -mt-1 flex flex-wrap items-center gap-2">
+                          <p
+                            role={
+                              newCepLookupState === 'not_found' ? 'alert' : undefined
+                            }
+                            className={`text-xs ${
+                              newCepLookupState === 'not_found'
+                                ? 'text-red-700'
+                                : 'text-[#5A606B]'
+                            }`}
+                          >
+                            {newCepFeedback}
+                          </p>
+                          {newCepLookupState === 'error' &&
+                            sanitizeCepDigits(newCep).length === 8 && (
+                              <button
+                                type="button"
+                                onClick={() => void lookupNewAddressCep(newCep)}
+                                className="text-xs font-semibold text-[#536895] hover:underline"
+                              >
+                                Tentar consultar novamente
+                              </button>
+                            )}
+                        </div>
+                      )}
+
                       <input
                         type="text"
                         required
@@ -973,6 +1295,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         className="sm:col-span-4 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                       <input
+                        ref={newNumberInputRef}
                         type="text"
                         required
                         value={newNumber}
@@ -982,21 +1305,33 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                       />
                       <input
                         type="text"
-                        required
-                        value={newNeighborhood}
-                        onChange={(e) => setNewNeighborhood(e.target.value)}
-                        placeholder="Bairro *"
-                        className="sm:col-span-3 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
+                        value={newComplement}
+                        onChange={(e) => setNewComplement(e.target.value)}
+                        placeholder="Complemento (opcional)"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                       <input
                         type="text"
+                        name="neighborhood"
+                        value={newNeighborhood}
+                        onChange={(e) => setNewNeighborhood(e.target.value)}
+                        placeholder="Bairro"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
+                      />
+                      <input
+                        type="text"
+                        name="city"
+                        autoComplete="address-level2"
                         required
                         value={newCity}
                         onChange={(e) => setNewCity(e.target.value)}
                         placeholder="Cidade *"
-                        className="sm:col-span-3 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
+                        className="sm:col-span-2 rounded-lg border border-[#DBD6BE] bg-[#FAF8F4] px-3 py-2 text-xs focus:outline-none focus:border-[#536895]"
                       />
                     </div>
+                    {newAddressError && (
+                      <p className="text-xs text-red-700">{newAddressError}</p>
+                    )}
                     <button
                       type="submit"
                       className="px-5 py-2.5 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors"

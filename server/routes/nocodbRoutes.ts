@@ -169,6 +169,59 @@ const VALID_BRAZILIAN_UFS = new Set([
   'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
 ]);
 
+const BRAZILIAN_STATE_NAME_TO_UF: Record<string, string> = {
+  ACRE: 'AC',
+  ALAGOAS: 'AL',
+  AMAPA: 'AP',
+  AMAZONAS: 'AM',
+  BAHIA: 'BA',
+  CEARA: 'CE',
+  'DISTRITO FEDERAL': 'DF',
+  'ESPIRITO SANTO': 'ES',
+  GOIAS: 'GO',
+  MARANHAO: 'MA',
+  'MATO GROSSO': 'MT',
+  'MATO GROSSO DO SUL': 'MS',
+  'MINAS GERAIS': 'MG',
+  PARA: 'PA',
+  PARAIBA: 'PB',
+  PARANA: 'PR',
+  PERNAMBUCO: 'PE',
+  PIAUI: 'PI',
+  'RIO DE JANEIRO': 'RJ',
+  'RIO GRANDE DO NORTE': 'RN',
+  'RIO GRANDE DO SUL': 'RS',
+  RONDONIA: 'RO',
+  RORAIMA: 'RR',
+  'SANTA CATARINA': 'SC',
+  'SAO PAULO': 'SP',
+  SERGIPE: 'SE',
+  TOCANTINS: 'TO',
+};
+
+function normalizeBrazilianUf(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const ascii = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .trim();
+  const lettersOnly = ascii.replace(/[^A-Z]/g, '');
+  if (lettersOnly.length === 2 && VALID_BRAZILIAN_UFS.has(lettersOnly)) {
+    return lettersOnly;
+  }
+  if (lettersOnly.startsWith('BR') && lettersOnly.length === 4) {
+    const sub = lettersOnly.slice(2);
+    if (VALID_BRAZILIAN_UFS.has(sub)) return sub;
+  }
+  const normalizedWords = ascii.replace(/\s+/g, ' ').trim();
+  if (BRAZILIAN_STATE_NAME_TO_UF[normalizedWords]) {
+    return BRAZILIAN_STATE_NAME_TO_UF[normalizedWords];
+  }
+  return lettersOnly.slice(0, 2);
+}
+
 async function linkRecordsWithRetry(params: {
   sourceTable: NocoTableKey;
   sourceRecordId: string;
@@ -335,10 +388,9 @@ function mapAddressRow(
       String(readField(row, meta, ['cidade', 'city', 'municipio']) ?? ''),
       120
     ),
-    state: sanitizeString(
-      String(readField(row, meta, ['estado', 'uf', 'state']) ?? ''),
-      4
-    ).toUpperCase(),
+    state: normalizeBrazilianUf(
+      readField(row, meta, ['estado', 'uf', 'state']) ?? ''
+    ),
     isDefault:
       isDefaultByMarker ||
       parseBooleanCell(
@@ -1697,9 +1749,9 @@ nocodbRouter.get(
   }
 );
 
-// --- Consulta Automática de CEP (ViaCEP com fallback confiável BrasilAPI) ---
+// --- Consulta Automática de CEP (API oficial ViaCEP) ---
 nocodbRouter.get('/cep/:cep', async (req: Request, res: Response) => {
-  const cepDigits = normalizeCep(String(req.params.cep ?? ''));
+  const cepDigits = String(req.params.cep ?? '').replace(/\D/g, '');
   if (!/^\d{8}$/.test(cepDigits)) {
     res.status(400).json({
       error: 'Informe um CEP válido com 8 dígitos.',
@@ -1708,53 +1760,104 @@ nocodbRouter.get('/cep/:cep', async (req: Request, res: Response) => {
     return;
   }
 
-  // 1. Consulta principal ao ViaCEP
+  let viaCepExplicitNotFound = false;
+
+  // 1. Consulta principal na API oficial ViaCEP
   try {
     const viaCepRes = await fetch(
       `https://viacep.com.br/ws/${cepDigits}/json/`,
       {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(7500),
       }
     );
 
     if (viaCepRes.ok) {
-      const data = (await viaCepRes.json()) as {
-        cep?: string;
-        logradouro?: string;
-        complemento?: string;
-        bairro?: string;
-        localidade?: string;
-        uf?: string;
-        erro?: boolean | string;
-      };
+      const rawText = await viaCepRes.text();
+      if (rawText) {
+        const data = JSON.parse(rawText) as {
+          cep?: string;
+          logradouro?: string;
+          complemento?: string;
+          bairro?: string;
+          localidade?: string;
+          uf?: string;
+          erro?: boolean | string;
+        };
 
-      if (data?.erro === true || data?.erro === 'true') {
-        res.status(404).json({
-          error:
-            'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.',
-          code: 'CEP_NOT_FOUND',
-        });
-        return;
-      }
-
-      if (data?.localidade && data?.uf) {
-        res.json({
-          cep: formatCepDisplay(cepDigits),
-          street: sanitizeString(data.logradouro, 180),
-          neighborhood: sanitizeString(data.bairro, 120),
-          city: sanitizeString(data.localidade, 120),
-          state: sanitizeString(data.uf, 2).toUpperCase(),
-          source: 'viacep',
-        });
-        return;
+        if (
+          data?.erro === true ||
+          String(data?.erro ?? '')
+            .trim()
+            .toLowerCase() === 'true'
+        ) {
+          viaCepExplicitNotFound = true;
+        } else if (data?.localidade && data?.uf) {
+          res.json({
+            cep: formatCepDisplay(cepDigits),
+            street: sanitizeString(data.logradouro, 180),
+            neighborhood: sanitizeString(data.bairro, 120),
+            city: sanitizeString(data.localidade, 120),
+            state: sanitizeString(data.uf, 2).toUpperCase(),
+            source: 'viacep',
+          });
+          return;
+        }
       }
     }
   } catch {
-    // Segue para fallback BrasilAPI quando houver timeout/indisponibilidade
+    // Segue para contingência quando ViaCEP estiver indisponível
   }
 
-  // 2. Fallback para BrasilAPI caso ViaCEP esteja indisponível
+  // 2. Contingência OpenCEP (resgata também CEPs gerais municipais como 15910-000)
+  let openCepExplicitNotFound = false;
+  try {
+    const openRes = await fetch(`https://opencep.com/v1/${cepDigits}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5500),
+    });
+
+    if (openRes.status === 404) {
+      openCepExplicitNotFound = true;
+    } else if (openRes.ok) {
+      const rawText = await openRes.text();
+      if (rawText) {
+        const data = JSON.parse(rawText) as {
+          logradouro?: string;
+          bairro?: string;
+          localidade?: string;
+          uf?: string;
+          error?: boolean;
+        };
+        if (data?.error) {
+          openCepExplicitNotFound = true;
+        } else if (data?.localidade && data?.uf) {
+          res.json({
+            cep: formatCepDisplay(cepDigits),
+            street: sanitizeString(data.logradouro, 180),
+            neighborhood: sanitizeString(data.bairro, 120),
+            city: sanitizeString(data.localidade, 120),
+            state: sanitizeString(data.uf, 2).toUpperCase(),
+            source: 'opencep',
+          });
+          return;
+        }
+      }
+    }
+  } catch {
+    // Segue para BrasilAPI
+  }
+
+  if (viaCepExplicitNotFound && openCepExplicitNotFound) {
+    res.status(404).json({
+      error:
+        'CEP não encontrado. Verifique os dígitos informados ou preencha o endereço manualmente.',
+      code: 'CEP_NOT_FOUND',
+    });
+    return;
+  }
+
+  // 3. Contingência BrasilAPI (somente se retornar 200 OK)
   try {
     const brRes = await fetch(
       `https://brasilapi.com.br/api/cep/v1/${cepDigits}`,
@@ -1764,36 +1867,39 @@ nocodbRouter.get('/cep/:cep', async (req: Request, res: Response) => {
       }
     );
 
-    if (brRes.status === 404) {
-      res.status(404).json({
-        error:
-          'CEP não encontrado. Verifique os dígitos ou preencha o endereço manualmente.',
-        code: 'CEP_NOT_FOUND',
-      });
-      return;
-    }
-
     if (brRes.ok) {
-      const data = (await brRes.json()) as {
-        street?: string;
-        neighborhood?: string;
-        city?: string;
-        state?: string;
-      };
-      if (data?.city && data?.state) {
-        res.json({
-          cep: formatCepDisplay(cepDigits),
-          street: sanitizeString(data.street, 180),
-          neighborhood: sanitizeString(data.neighborhood, 120),
-          city: sanitizeString(data.city, 120),
-          state: sanitizeString(data.state, 2).toUpperCase(),
-          source: 'brasilapi',
-        });
-        return;
+      const rawText = await brRes.text();
+      if (rawText) {
+        const data = JSON.parse(rawText) as {
+          street?: string;
+          neighborhood?: string;
+          city?: string;
+          state?: string;
+        };
+        if (data?.city && data?.state) {
+          res.json({
+            cep: formatCepDisplay(cepDigits),
+            street: sanitizeString(data.street, 180),
+            neighborhood: sanitizeString(data.neighborhood, 120),
+            city: sanitizeString(data.city, 120),
+            state: sanitizeString(data.state, 2).toUpperCase(),
+            source: 'brasilapi',
+          });
+          return;
+        }
       }
     }
   } catch {
-    // Ambas as consultas externas indisponíveis no momento
+    // Falha de conexão na contingência
+  }
+
+  if (viaCepExplicitNotFound) {
+    res.status(404).json({
+      error:
+        'CEP não encontrado. Verifique os dígitos informados ou preencha o endereço manualmente.',
+      code: 'CEP_NOT_FOUND',
+    });
+    return;
   }
 
   res.status(503).json({
@@ -2150,7 +2256,7 @@ nocodbRouter.post(
       const reference = sanitizeString(req.body?.reference, 180);
       const neighborhood = sanitizeString(req.body?.neighborhood, 120);
       const city = sanitizeString(req.body?.city, 120);
-      const state = sanitizeString(req.body?.state, 2).toUpperCase();
+      const state = normalizeBrazilianUf(req.body?.state);
       const isDefault = Boolean(req.body?.isDefault);
 
       if (
@@ -2158,13 +2264,12 @@ nocodbRouter.post(
         cepDigits.length !== 8 ||
         !street ||
         !number ||
-        !neighborhood ||
         !city ||
-        state.length !== 2
+        !VALID_BRAZILIAN_UFS.has(state)
       ) {
         res.status(400).json({
           error:
-            'Preencha todos os campos obrigatórios do endereço (CEP com 8 dígitos, rua, número, bairro, cidade e UF).',
+            'Preencha todos os campos obrigatórios do endereço (CEP com 8 dígitos, rua, número, cidade e UF brasileira válida).',
         });
         return;
       }
@@ -2312,19 +2417,18 @@ nocodbRouter.post(
       const reference = sanitizeString(addressInput.reference, 180);
       const neighborhood = sanitizeString(addressInput.neighborhood, 120);
       const city = sanitizeString(addressInput.city, 120);
-      const state = sanitizeString(addressInput.state, 2).toUpperCase();
+      const state = normalizeBrazilianUf(addressInput.state);
 
       if (
         cepDigits.length !== 8 ||
         !street ||
         !number ||
-        !neighborhood ||
         !city ||
         !VALID_BRAZILIAN_UFS.has(state)
       ) {
         res.status(400).json({
           error:
-            'Endereço incompleto ou inválido. Verifique CEP (8 dígitos), rua, número, bairro, cidade e UF válida.',
+            'Endereço incompleto ou inválido. Verifique CEP (8 dígitos), rua, número, cidade e UF válida.',
         });
         return;
       }

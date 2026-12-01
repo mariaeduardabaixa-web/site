@@ -146,7 +146,7 @@ export const apiClient = {
     neighborhood: string;
     city: string;
     state: string;
-    source: 'viacep' | 'brasilapi';
+    source: 'viacep' | 'brasilapi' | 'opencep';
   }> {
     const digits = (cep ?? '').replace(/\D/g, '');
     return apiFetch(`/api/cep/${encodeURIComponent(digits)}`, { signal });
