@@ -33,7 +33,20 @@ import {
   serializeLoyaltyToObservacoes,
   validateLoyaltyCouponForCustomer,
 } from '../../src/services/loyaltyService';
-import type { LoyaltyState } from '../../src/types';
+import {
+  buildErpDeliveryConfirmationPayload,
+  buildErpTimelineFromStep,
+  getDeliveryTrackingRegion,
+  getErpDefinitionByStep,
+  isMonteAltoSP,
+  normalizeOrderForErpView,
+} from '../../src/services/erpService';
+import type {
+  Address,
+  LoyaltyState,
+  Order,
+  OrderDeliveryConfirmation,
+} from '../../src/types';
 
 export const nocodbRouter = Router();
 
@@ -114,7 +127,7 @@ const DEFAULT_BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
     id: 'P',
     name: 'Pequena (P)',
     label: 'Pequena',
-    price: 40.88,
+    price: 50.0,
     widthCm: 28,
     heightCm: 32,
     depthCm: 8,
@@ -126,7 +139,7 @@ const DEFAULT_BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
     id: 'M',
     name: 'Média (M)',
     label: 'Média',
-    price: 50.0,
+    price: 66.0,
     widthCm: 35,
     heightCm: 40,
     depthCm: 10,
@@ -139,7 +152,7 @@ const DEFAULT_BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
     id: 'G',
     name: 'Grande (G)',
     label: 'Grande',
-    price: 59.0,
+    price: 70.0,
     widthCm: 42,
     heightCm: 46,
     depthCm: 12,
@@ -150,16 +163,6 @@ const DEFAULT_BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
   },
 };
 
-const ORDER_TIMELINE_STEPS = [
-  'Pedido confirmado',
-  'Pagamento aprovado',
-  'Em produção',
-  'Pronto para envio',
-  'Pedido enviado',
-  'Em trânsito',
-  'Saiu para entrega',
-  'Entregue',
-] as const;
 
 const PROMO_MARKER = '[IE_PROMO_1A_COMPRA_USADA]';
 const DEFAULT_ADDR_MARKER = '[PADRAO]';
@@ -290,35 +293,247 @@ function parseJsonSafe<T>(val: unknown, fallback: T): T {
   return fallback;
 }
 
-function mapStepToNocoPedidoStatus(stepIndex: number): string {
-  if (stepIndex <= 0) return 'Aguardando Pagamento';
-  if (stepIndex === 1) return 'Aguardando Arte';
-  if (stepIndex === 2) return 'Em Producao';
-  if (stepIndex === 3) return 'Em Separacao';
-  if (stepIndex >= 4 && stepIndex <= 6) return 'Enviado';
-  return 'Entregue';
+function mapTrackingToNocoStatus(
+  isConfirmed: boolean,
+  address?: Partial<Pick<Address, 'city' | 'state' | 'cep'>> | null
+) {
+  const deliveryMode = getDeliveryTrackingRegion(address);
+  const isMonteAlto = deliveryMode === 'monte_alto_sp';
+  const stepDef = getErpDefinitionByStep(isConfirmed ? 1 : 0, address);
+
+  return {
+    deliveryMode,
+    isMonteAlto,
+    stepDef,
+    pedidoStatus: isConfirmed ? 'Entregue' : 'Enviado',
+    entregaStatus: isConfirmed
+      ? 'Entregue'
+      : isMonteAlto
+        ? 'Saiu para Entrega'
+        : 'Em Transito',
+    servicoContratado: isMonteAlto
+      ? 'Entrega Local - Monte Alto/SP'
+      : 'Correios',
+  };
 }
 
-function mapStepToNocoEntregaStatus(stepIndex: number): string {
-  if (stepIndex <= 2) return 'Nao Expedida';
-  if (stepIndex === 3) return 'Aguardando Coleta';
-  if (stepIndex === 4 || stepIndex === 5) return 'Em Transito';
-  if (stepIndex === 6) return 'Saiu para Entrega';
-  return 'Entregue';
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !lower ||
+    lower === 'localhost' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower === '::1' ||
+    lower === '0:0:0:0:0:0:0:1' ||
+    lower.startsWith('fe80:') ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd')
+  ) {
+    return true;
+  }
+
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((n) => Number(n));
+    if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function buildTimeline(activeStepIndex: number, createdAtIso: string) {
-  const safeIdx = Math.max(
-    0,
-    Math.min(ORDER_TIMELINE_STEPS.length - 1, activeStepIndex)
-  );
+function parseSafeExternalWebhookUrl(rawUrl?: string): URL | null {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
-  return ORDER_TIMELINE_STEPS.map((status, idx) => ({
-    step: idx + 1,
-    status,
-    completed: idx <= safeIdx,
-    timestamp: idx === 0 ? createdAtIso : undefined,
-  }));
+async function dispatchDeliveryConfirmationToErpWebhook(
+  payload: ReturnType<typeof buildErpDeliveryConfirmationPayload>
+): Promise<{
+  synced: boolean;
+  syncedAt?: string;
+  referenceId?: string;
+}> {
+  const targetUrl = parseSafeExternalWebhookUrl(process.env.ERP_WMS_WEBHOOK_URL);
+  if (!targetUrl) {
+    return { synced: false };
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const token = String(process.env.ERP_WMS_API_TOKEN ?? '').trim();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const res = await fetch(targetUrl.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      return { synced: false };
+    }
+
+    const body = (await res.json().catch(() => null)) as {
+      referenceId?: unknown;
+      id?: unknown;
+    } | null;
+
+    return {
+      synced: true,
+      syncedAt: new Date().toISOString(),
+      referenceId:
+        typeof body?.referenceId === 'string'
+          ? body.referenceId.slice(0, 80)
+          : typeof body?.id === 'string'
+            ? body.id.slice(0, 80)
+            : undefined,
+    };
+  } catch {
+    return { synced: false };
+  }
+}
+
+async function syncOrderDeliveryToEntregasTable(params: {
+  orderId: string;
+  orderCode: string;
+  addressId?: string;
+  addressSummary: Address;
+  isConfirmed: boolean;
+  eventTimestampIso: string;
+}): Promise<void> {
+  try {
+    const entregasMeta = await getTableMeta('entregas').catch(() => null);
+    if (!entregasMeta) return;
+
+    const nocoTracking = mapTrackingToNocoStatus(
+      params.isConfirmed,
+      params.addressSummary
+    );
+    const cityLabel = params.addressSummary.city || '';
+    const ufLabel = normalizeBrazilianUf(params.addressSummary.state);
+    const destinationText = [cityLabel, ufLabel].filter(Boolean).join('/');
+    const entregaTitle = `${params.orderCode} · ${nocoTracking.servicoContratado}`;
+    const responseNote = params.isConfirmed
+      ? `Recebimento confirmado pelo cliente em ${params.eventTimestampIso}${
+          destinationText ? ` (${destinationText})` : ''
+        }. Status atualizado para Pedido entregue.`
+      : `${nocoTracking.stepDef.label}${
+          destinationText ? ` (${destinationText})` : ''
+        }`;
+
+    const linkedEntregas = await fetchFullLinkedRecords({
+      sourceTable: 'pedidos',
+      sourceRecordId: params.orderId,
+      targetTable: 'entregas',
+      linkAliasHints: ['entregas', 'entrega'],
+    });
+
+    const existingEntrega = linkedEntregas[0];
+    if (existingEntrega) {
+      const entregaPk = getRecordPk(existingEntrega, entregasMeta);
+      if (entregaPk) {
+        await updateRecord('entregas', entregaPk, [
+          { aliases: ['title'], value: entregaTitle },
+          { aliases: ['codigodaentrega', 'codigo'], value: params.orderCode },
+          {
+            aliases: ['status'],
+            value: params.isConfirmed ? 'Resolvida' : 'Aberta',
+          },
+          ...(params.isConfirmed
+            ? [
+                {
+                  aliases: ['datadaentrega', 'dataentrega'],
+                  value: params.eventTimestampIso,
+                },
+                { aliases: ['resposta'], value: responseNote },
+                {
+                  aliases: ['datadaresposta'],
+                  value: params.eventTimestampIso,
+                },
+              ]
+            : []),
+        ]);
+        return;
+      }
+    }
+
+    const createdEntrega = await createRecord('entregas', [
+      { aliases: ['title'], value: entregaTitle },
+      { aliases: ['codigodaentrega', 'codigo'], value: params.orderCode },
+      { aliases: ['dataenvio'], value: params.eventTimestampIso },
+      {
+        aliases: ['status'],
+        value: params.isConfirmed ? 'Resolvida' : 'Aberta',
+      },
+      ...(params.isConfirmed
+        ? [
+            {
+              aliases: ['datadaentrega', 'dataentrega'],
+              value: params.eventTimestampIso,
+            },
+            { aliases: ['resposta'], value: responseNote },
+            {
+              aliases: ['datadaresposta'],
+              value: params.eventTimestampIso,
+            },
+          ]
+        : []),
+    ]);
+
+    const newEntregaId = getRecordPk(createdEntrega.record, createdEntrega.meta);
+    if (newEntregaId) {
+      await linkRecordsWithRetry({
+        sourceTable: 'entregas',
+        sourceRecordId: newEntregaId,
+        targetTable: 'pedidos',
+        targetRecordId: params.orderId,
+        linkAliasHints: ['pedido', 'pedidos'],
+      });
+      if (params.addressId && !params.addressId.startsWith('addr-')) {
+        await tryLinkRecords({
+          sourceTable: 'entregas',
+          sourceRecordId: newEntregaId,
+          targetTable: 'enderecos',
+          targetRecordId: params.addressId,
+          linkAliasHints: ['endereco', 'enderecos'],
+        });
+      }
+    }
+  } catch {
+    // Non-fatal: PedidosClientes maintains authoritative tracking state
+  }
 }
 
 function encodeAddressReferenceField(
@@ -1029,6 +1244,41 @@ async function fetchCatalogFromNocoDB(): Promise<CatalogPayload> {
         };
       }
 
+      // Atualiza no NocoDB se a tabela Produtos ainda estiver com preços anteriores (40.88 / 50.00 / 60.00 / 59.00)
+      const hasLegacyCatalogPrices =
+        Math.abs(sizes.P.price - 40.88) < 0.01 ||
+        Math.abs(sizes.G.price - 59.0) < 0.01 ||
+        Math.abs(sizes.M.price - 60.0) < 0.01;
+      if (hasLegacyCatalogPrices) {
+        const legacyOptions: Record<BagSizeId, number[]> = {
+          P: [40.88],
+          M: [50.0, 60.0],
+          G: [59.0],
+        };
+        for (const sizeId of ['P', 'M', 'G'] as BagSizeId[]) {
+          const pk = productIds[sizeId];
+          const targetPrice = DEFAULT_BAG_SIZES[sizeId].price;
+          const isLegacy = legacyOptions[sizeId].some(
+            (legacyPrice) => Math.abs(sizes[sizeId].price - legacyPrice) < 0.01
+          );
+          if (pk && isLegacy) {
+            await updateRecord('produtos', pk, [
+              {
+                aliases: [
+                  'precovendabase',
+                  'preco',
+                  'valor',
+                  'price',
+                  'valorunitario',
+                ],
+                value: targetPrice,
+              },
+            ]).catch(() => {});
+            sizes[sizeId].price = targetPrice;
+          }
+        }
+      }
+
       const data = { sizes, productIds };
       catalogCache = { fetchedAt: Date.now(), data };
       return data;
@@ -1334,8 +1584,9 @@ async function hydrateOrderRow(
 
   const eventosJson = parseJsonSafe<{
     currentStepIndex?: number;
+    deliveryMode?: 'monte_alto_sp' | 'correios';
     customerSnapshot?: { name?: string; email?: string; phone?: string };
-    shippingAddress?: Record<string, unknown>;
+    shippingAddress?: Partial<Address>;
     pricing?: {
       subtotal?: number;
       discountAmount?: number;
@@ -1355,14 +1606,7 @@ async function hydrateOrderRow(
       paidAt?: string;
     };
     erpPayload?: Record<string, unknown>;
-    deliveryConfirmation?: {
-      confirmed: true;
-      statusLabel: 'Entrega confirmada pelo cliente';
-      confirmedAt: string;
-      previousStatus: string;
-      erpSyncStatus: 'pending_erp_connection';
-      erpPreparedPayload: Record<string, unknown>;
-    };
+    deliveryConfirmation?: Partial<OrderDeliveryConfirmation>;
     review?: {
       rating: 1 | 2 | 3 | 4 | 5;
       comment?: string;
@@ -1379,20 +1623,11 @@ async function hydrateOrderRow(
     readField(row, pedidosMeta, ['statuspagamento']) ?? ''
   ).trim();
 
-  let currentStepIndex =
-    typeof eventosJson?.currentStepIndex === 'number'
-      ? eventosJson.currentStepIndex
-      : 1;
-  if (eventosJson?.currentStepIndex === undefined) {
-    if (statusText.toLowerCase().includes('entregue')) currentStepIndex = 7;
-    else if (statusText.toLowerCase().includes('enviado')) currentStepIndex = 4;
-    else if (statusText.toLowerCase().includes('separacao')) currentStepIndex = 3;
-    else if (statusText.toLowerCase().includes('producao')) currentStepIndex = 2;
-  }
-  currentStepIndex = Math.max(
-    0,
-    Math.min(ORDER_TIMELINE_STEPS.length - 1, currentStepIndex)
+  // Nunca marcar o pedido como entregue automaticamente sem confirmação explícita do cliente
+  const isDeliveryConfirmed = Boolean(
+    eventosJson?.deliveryConfirmation?.confirmed === true
   );
+  const currentStepIndex = isDeliveryConfirmed ? 1 : 0;
 
   // Linked Personalizacoes (hydrating complete JSON attachments sequentially)
   const linkedPers = persMeta
@@ -1562,18 +1797,49 @@ async function hydrateOrderRow(
     paidAt: eventosJson?.payment?.paidAt ?? payObs?.paidAt ?? (payTableDateRaw || createdAt),
   };
 
-  const shippingAddress = eventosJson?.shippingAddress ?? {
-    id: `addr-${orderPk}`,
-    label: 'Endereço de entrega',
-    cep: '',
-    street: 'Endereço cadastrado',
-    number: '',
-    complement: '',
-    neighborhood: '',
-    city: '',
-    state: '',
-    isDefault: true,
+  let shippingAddress: Address = {
+    id: sanitizeString(String(eventosJson?.shippingAddress?.id ?? ''), 64) || `addr-${orderPk}`,
+    label: sanitizeString(String(eventosJson?.shippingAddress?.label ?? ''), 60) || 'Endereço de entrega',
+    cep: sanitizeString(String(eventosJson?.shippingAddress?.cep ?? ''), 20),
+    street: sanitizeString(String(eventosJson?.shippingAddress?.street ?? ''), 180) || 'Endereço cadastrado',
+    number: sanitizeString(String(eventosJson?.shippingAddress?.number ?? ''), 30),
+    complement: sanitizeString(String(eventosJson?.shippingAddress?.complement ?? ''), 120),
+    ...(eventosJson?.shippingAddress?.reference
+      ? { reference: sanitizeString(String(eventosJson.shippingAddress.reference), 180) }
+      : {}),
+    neighborhood: sanitizeString(String(eventosJson?.shippingAddress?.neighborhood ?? ''), 120),
+    city: sanitizeString(String(eventosJson?.shippingAddress?.city ?? ''), 120),
+    state: normalizeBrazilianUf(eventosJson?.shippingAddress?.state ?? ''),
+    isDefault: Boolean(eventosJson?.shippingAddress?.isDefault ?? true),
   };
+
+  if (!shippingAddress.city || !shippingAddress.state) {
+    const enderecosMeta = await getTableMeta('enderecos').catch(() => null);
+    if (enderecosMeta) {
+      const linkedAddrs = await fetchFullLinkedRecords({
+        sourceTable: 'pedidos',
+        sourceRecordId: orderPk,
+        targetTable: 'enderecos',
+        linkAliasHints: ['enderecoentrega', 'enderecos', 'endereco'],
+      });
+      if (linkedAddrs[0]) {
+        const mappedAddr = mapAddressRow(linkedAddrs[0], enderecosMeta);
+        shippingAddress = {
+          ...mappedAddr,
+          ...shippingAddress,
+          city: shippingAddress.city || mappedAddr.city,
+          state: shippingAddress.state || mappedAddr.state,
+          cep: shippingAddress.cep || mappedAddr.cep,
+          street:
+            shippingAddress.street !== 'Endereço cadastrado'
+              ? shippingAddress.street
+              : mappedAddr.street,
+          neighborhood: shippingAddress.neighborhood || mappedAddr.neighborhood,
+          number: shippingAddress.number || mappedAddr.number,
+        };
+      }
+    }
+  }
 
   const customerSnapshot = {
     name: eventosJson?.customerSnapshot?.name || 'Cliente',
@@ -1588,10 +1854,66 @@ async function hydrateOrderRow(
         ? (eventosJson.erpPayload.items as Array<Record<string, unknown>>)
         : [];
 
+  const nocoTracking = mapTrackingToNocoStatus(
+    isDeliveryConfirmed,
+    shippingAddress
+  );
+
+  const normalizedConfirmation: OrderDeliveryConfirmation | undefined =
+    isDeliveryConfirmed
+      ? {
+          confirmed: true,
+          statusLabel: 'Pedido entregue',
+          confirmedAt:
+            sanitizeString(
+              String(eventosJson?.deliveryConfirmation?.confirmedAt ?? ''),
+              60
+            ) || createdAt,
+          previousStatus: getErpDefinitionByStep(0, shippingAddress).label,
+          erpSyncStatus:
+            eventosJson?.deliveryConfirmation?.erpSyncStatus === 'synced'
+              ? 'synced'
+              : 'pending_erp_connection',
+          ...(eventosJson?.deliveryConfirmation?.erpSyncedAt
+            ? {
+                erpSyncedAt: sanitizeString(
+                  String(eventosJson.deliveryConfirmation.erpSyncedAt),
+                  60
+                ),
+              }
+            : {}),
+          ...(eventosJson?.deliveryConfirmation?.erpReferenceId
+            ? {
+                erpReferenceId: sanitizeString(
+                  String(eventosJson.deliveryConfirmation.erpReferenceId),
+                  80
+                ),
+              }
+            : {}),
+          erpPreparedPayload: buildErpDeliveryConfirmationPayload(
+            {
+              id: orderPk,
+              code,
+              customerId,
+              customerSnapshot,
+              shippingAddress,
+            },
+            sanitizeString(
+              String(eventosJson?.deliveryConfirmation?.confirmedAt ?? ''),
+              60
+            ) || createdAt,
+            eventosJson?.deliveryConfirmation?.erpSyncStatus === 'synced'
+              ? 'synced'
+              : 'pending_erp_connection'
+          ),
+        }
+      : undefined;
+
   const erpPayload = {
     schemaVersion: '1.0',
     targetModule: 'Pedidos de Clientes',
-    integrationStatus: 'pending_erp_connection',
+    integrationStatus:
+      normalizedConfirmation?.erpSyncStatus ?? 'pending_erp_connection',
     ...(eventosJson?.erpPayload ?? {}),
     orderReference: code,
     createdAt,
@@ -1620,13 +1942,13 @@ async function hydrateOrderRow(
     payment,
   };
 
-  return {
+  const baseHydratedOrder: Order = {
     id: orderPk,
     code,
     customerId,
     customerSnapshot,
     shippingAddress,
-    items,
+    items: items as unknown as Order['items'],
     pricing: {
       subtotal,
       discountAmount,
@@ -1644,19 +1966,37 @@ async function hydrateOrderRow(
           }
         : {}),
     },
-    orderStatus: statusText || undefined,
+    orderStatus: isDeliveryConfirmed
+      ? 'Entregue'
+      : nocoTracking.pedidoStatus,
     paymentStatusNoco: payTableStatusRaw || paymentStatusNoco || undefined,
     payment,
+    deliveryMode: nocoTracking.deliveryMode,
     currentStepIndex,
-    ...(eventosJson?.deliveryConfirmation
-      ? { deliveryConfirmation: eventosJson.deliveryConfirmation }
+    erpStatusCode: isDeliveryConfirmed
+      ? 'ENTREGA_CONFIRMADA_CLIENTE'
+      : nocoTracking.stepDef.code,
+    erpStatusLabel: isDeliveryConfirmed
+      ? 'Pedido entregue'
+      : nocoTracking.stepDef.label,
+    ...(normalizedConfirmation
+      ? { deliveryConfirmation: normalizedConfirmation }
       : {}),
     ...(eventosJson?.review ? { review: eventosJson.review } : {}),
-    timeline: buildTimeline(currentStepIndex, createdAt),
+    timeline: buildErpTimelineFromStep(
+      currentStepIndex,
+      createdAt,
+      normalizedConfirmation,
+      'erp_wms_sync',
+      undefined,
+      shippingAddress
+    ),
     isDemonstrativeTracking: true as const,
-    erpPayload,
+    erpPayload: erpPayload as unknown as Order['erpPayload'],
     createdAt,
   };
+
+  return normalizeOrderForErpView(baseHydratedOrder);
 }
 
 async function fetchCustomerFullOrders(customerId: string, customerEmail: string) {
@@ -2867,8 +3207,16 @@ nocodbRouter.post(
         })
         .join('\n');
 
-      const currentStepIndex = 1;
-      const timeline = buildTimeline(currentStepIndex, nowIso);
+      const currentStepIndex = 0;
+      const nocoTracking = mapTrackingToNocoStatus(false, savedAddress);
+      const timeline = buildErpTimelineFromStep(
+        currentStepIndex,
+        nowIso,
+        undefined,
+        'erp_wms_sync',
+        undefined,
+        savedAddress
+      );
       const nocoFormaPagamento =
         paymentMethod === 'pix_demo'
           ? 'PIX'
@@ -2888,7 +3236,7 @@ nocodbRouter.post(
           { aliases: ['datapedido'], value: nowIso },
           {
             aliases: ['status'],
-            value: mapStepToNocoPedidoStatus(currentStepIndex),
+            value: nocoTracking.pedidoStatus,
           },
           { aliases: ['canal'], value: 'Site 3D' },
           { aliases: ['fretecobrado'], value: shippingFee },
@@ -2908,12 +3256,20 @@ nocodbRouter.post(
           { aliases: ['statusarte'], value: 'Aprovada' },
           {
             aliases: ['statusentrega'],
-            value: mapStepToNocoEntregaStatus(currentStepIndex),
+            value: nocoTracking.entregaStatus,
           },
+          {
+            aliases: ['servicocontratado'],
+            value: nocoTracking.servicoContratado,
+          },
+          { aliases: ['dataexpedicao'], value: nowIso },
           {
             aliases: ['eventosrastreio'],
             value: {
               currentStepIndex,
+              deliveryMode: nocoTracking.deliveryMode,
+              erpStatusCode: nocoTracking.stepDef.code,
+              erpStatusLabel: nocoTracking.stepDef.label,
               timeline,
               customerSnapshot: { name, email, phone },
               shippingAddress: savedAddress,
@@ -2976,6 +3332,16 @@ nocodbRouter.post(
             502
           );
         }
+
+        // Sincroniza registro inicial de entrega na tabela entregas (não bloqueante)
+        await syncOrderDeliveryToEntregasTable({
+          orderId: createdOrderId,
+          orderCode,
+          addressId: savedAddress.id,
+          addressSummary: savedAddress,
+          isConfirmed: false,
+          eventTimestampIso: nowIso,
+        });
 
         // 6. Upload complete 3D configuration JSON to NocoDB Storage & create Personalizacao rows
         const persistedItems: Array<{
@@ -3243,7 +3609,7 @@ nocodbRouter.post(
               id: createdOrderId,
               code: orderCode,
               createdAt: nowIso,
-              orderStatus: mapStepToNocoPedidoStatus(currentStepIndex),
+              orderStatus: nocoTracking.pedidoStatus,
               paymentStatus: 'Pago',
               pricingTotal: total,
               itemsCount: validatedItems.length,
@@ -3266,6 +3632,9 @@ nocodbRouter.post(
             aliases: ['eventosrastreio'],
             value: {
               currentStepIndex,
+              deliveryMode: nocoTracking.deliveryMode,
+              erpStatusCode: nocoTracking.stepDef.code,
+              erpStatusLabel: nocoTracking.stepDef.label,
               timeline,
               customerSnapshot: { name, email, phone },
               shippingAddress: savedAddress,
@@ -3323,7 +3692,7 @@ nocodbRouter.post(
         );
         updatedCustomer.hasUsedFirstPurchasePromo = true;
 
-        const orderResponse = {
+        const orderResponse = normalizeOrderForErpView({
           id: createdOrderId,
           code: orderCode,
           customerId,
@@ -3344,14 +3713,17 @@ nocodbRouter.post(
                 }
               : {}),
           },
-          orderStatus: mapStepToNocoPedidoStatus(currentStepIndex),
+          orderStatus: nocoTracking.pedidoStatus,
           payment: paymentInfo,
+          deliveryMode: nocoTracking.deliveryMode,
           currentStepIndex,
+          erpStatusCode: nocoTracking.stepDef.code,
+          erpStatusLabel: nocoTracking.stepDef.label,
           timeline,
           isDemonstrativeTracking: true as const,
-          erpPayload,
+          erpPayload: erpPayload as unknown as Order['erpPayload'],
           createdAt: nowIso,
-        };
+        });
 
         res.status(201).json({
           order: orderResponse,
@@ -3376,84 +3748,17 @@ nocodbRouter.post(
   }
 );
 
-nocodbRouter.patch(
-  '/pedidos/:id/etapa',
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const id = sanitizeString(req.params.id, 64);
-      const stepIndex = Math.max(
-        0,
-        Math.min(
-          ORDER_TIMELINE_STEPS.length - 1,
-          Math.round(Number(req.body?.stepIndex) || 0)
-        )
-      );
-
-      if (!id) {
-        res.status(400).json({ error: 'ID do pedido inválido.' });
-        return;
-      }
-
-      const meta = await getTableMeta('pedidos');
-      const { list } = await listRecords('pedidos', {
-        limit: 10,
-        where: `(${meta.pkField},eq,${id.replace(/[~(),]/g, '')})`,
-      });
-      const existingRow = list[0];
-      const existingEvents = existingRow
-        ? parseJsonSafe<Record<string, unknown>>(
-            readField(existingRow, meta, ['eventosrastreio']),
-            {}
-          )
-        : {};
-      const createdAt = existingRow
-        ? String(
-            readField(existingRow, meta, ['datapedido', 'CreatedAt']) ??
-              new Date().toISOString()
-          )
-        : new Date().toISOString();
-
-      await updateRecord('pedidos', id, [
-        {
-          aliases: ['status'],
-          value: mapStepToNocoPedidoStatus(stepIndex),
-        },
-        {
-          aliases: ['statusentrega'],
-          value: mapStepToNocoEntregaStatus(stepIndex),
-        },
-        {
-          aliases: ['eventosrastreio'],
-          value: {
-            ...existingEvents,
-            currentStepIndex: stepIndex,
-            timeline: buildTimeline(stepIndex, createdAt),
-          },
-        },
-      ]);
-
-      invalidateCustomerCaches();
-
-      res.json({
-        ok: true,
-        id,
-        currentStepIndex: stepIndex,
-        status: ORDER_TIMELINE_STEPS[stepIndex],
-      });
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-async function verifyOrderOwnershipIfProvided(
+async function verifyOrderOwnership(
   orderId: string,
+  existingEvents: Record<string, unknown>,
   customerId?: string,
   customerEmail?: string
-): Promise<boolean> {
+): Promise<{ status: 200 | 401 | 403; allowed: boolean }> {
   const cleanCustomerId = sanitizeString(customerId, 64);
   const cleanEmail = sanitizeString(customerEmail, 160).toLowerCase();
-  if (!cleanCustomerId && !cleanEmail) return true;
+  if (!cleanCustomerId && !cleanEmail) {
+    return { status: 401, allowed: false };
+  }
 
   const linkedClients = await listLinkedRecords({
     sourceTable: 'pedidos',
@@ -3463,21 +3768,169 @@ async function verifyOrderOwnershipIfProvided(
     limit: 1,
   });
   const clientRow = linkedClients[0];
-  if (!clientRow) return true;
+  if (clientRow) {
+    const clientesMeta = await getTableMeta('clientes');
+    const linkedPk = getRecordPk(clientRow, clientesMeta);
+    const linkedEmail = sanitizeString(
+      String(
+        readField(clientRow, clientesMeta, ['email', 'emailcliente', 'mail']) ?? ''
+      ),
+      160
+    ).toLowerCase();
 
-  const clientesMeta = await getTableMeta('clientes');
-  const linkedPk = getRecordPk(clientRow, clientesMeta);
-  const linkedEmail = sanitizeString(
+    if (cleanCustomerId && linkedPk && cleanCustomerId === linkedPk) {
+      return { status: 200, allowed: true };
+    }
+    if (cleanEmail && linkedEmail && cleanEmail === linkedEmail) {
+      return { status: 200, allowed: true };
+    }
+    return { status: 403, allowed: false };
+  }
+
+  const snapEmail = sanitizeString(
     String(
-      readField(clientRow, clientesMeta, ['email', 'emailcliente', 'mail']) ?? ''
+      (existingEvents.customerSnapshot as { email?: string } | undefined)?.email ?? ''
     ),
     160
   ).toLowerCase();
-
-  if (cleanCustomerId && linkedPk && cleanCustomerId === linkedPk) return true;
-  if (cleanEmail && linkedEmail && cleanEmail === linkedEmail) return true;
-  return false;
+  if (snapEmail && cleanEmail && snapEmail === cleanEmail) {
+    return { status: 200, allowed: true };
+  }
+  return { status: 403, allowed: false };
 }
+
+async function resolveOrderAddress(
+  orderId: string,
+  existingEvents: Record<string, unknown>
+): Promise<Address> {
+  const rawAddr = (existingEvents.shippingAddress ?? {}) as Partial<Address>;
+  let addr: Address = {
+    id: sanitizeString(String(rawAddr.id ?? ''), 64) || `addr-${orderId}`,
+    label: sanitizeString(String(rawAddr.label ?? ''), 60) || 'Endereço de entrega',
+    cep: sanitizeString(String(rawAddr.cep ?? ''), 20),
+    street: sanitizeString(String(rawAddr.street ?? ''), 180) || 'Endereço cadastrado',
+    number: sanitizeString(String(rawAddr.number ?? ''), 30),
+    complement: sanitizeString(String(rawAddr.complement ?? ''), 120),
+    ...(rawAddr.reference
+      ? { reference: sanitizeString(String(rawAddr.reference), 180) }
+      : {}),
+    neighborhood: sanitizeString(String(rawAddr.neighborhood ?? ''), 120),
+    city: sanitizeString(String(rawAddr.city ?? ''), 120),
+    state: normalizeBrazilianUf(rawAddr.state ?? ''),
+    isDefault: Boolean(rawAddr.isDefault ?? true),
+  };
+
+  if (!addr.city || !addr.state) {
+    const enderecosMeta = await getTableMeta('enderecos').catch(() => null);
+    if (enderecosMeta) {
+      const linkedAddrs = await fetchFullLinkedRecords({
+        sourceTable: 'pedidos',
+        sourceRecordId: orderId,
+        targetTable: 'enderecos',
+        linkAliasHints: ['enderecoentrega', 'enderecos', 'endereco'],
+      });
+      if (linkedAddrs[0]) {
+        const mapped = mapAddressRow(linkedAddrs[0], enderecosMeta);
+        addr = {
+          ...mapped,
+          ...addr,
+          city: addr.city || mapped.city,
+          state: addr.state || mapped.state,
+          cep: addr.cep || mapped.cep,
+        };
+      }
+    }
+  }
+  return addr;
+}
+
+nocodbRouter.patch(
+  '/pedidos/:id/etapa',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const id = sanitizeString(req.params.id, 64);
+      if (!id) {
+        res.status(400).json({ error: 'ID do pedido inválido.' });
+        return;
+      }
+
+      const meta = await getTableMeta('pedidos');
+      const { record: existingRow } = await getRecordByPk('pedidos', id);
+      if (!existingRow) {
+        res.status(404).json({ error: 'Pedido não encontrado.' });
+        return;
+      }
+
+      const existingEvents = parseJsonSafe<Record<string, unknown>>(
+        readField(existingRow, meta, ['eventosrastreio']),
+        {}
+      );
+      const createdAt = String(
+        readField(existingRow, meta, ['datapedido', 'CreatedAt']) ??
+          new Date().toISOString()
+      );
+      const shippingAddress = await resolveOrderAddress(id, existingEvents);
+
+      // Regra obrigatória: nunca marcar como "Pedido entregue" antes da confirmação explícita do cliente
+      const existingConf = existingEvents.deliveryConfirmation as
+        | OrderDeliveryConfirmation
+        | undefined;
+      const isConfirmed = Boolean(existingConf?.confirmed === true);
+      const safeStepIndex = isConfirmed ? 1 : 0;
+      const nocoTracking = mapTrackingToNocoStatus(isConfirmed, shippingAddress);
+      const timeline = buildErpTimelineFromStep(
+        safeStepIndex,
+        createdAt,
+        isConfirmed ? existingConf : undefined,
+        'erp_wms_sync',
+        undefined,
+        shippingAddress
+      );
+
+      await updateRecord('pedidos', id, [
+        {
+          aliases: ['status'],
+          value: nocoTracking.pedidoStatus,
+        },
+        {
+          aliases: ['statusentrega'],
+          value: nocoTracking.entregaStatus,
+        },
+        {
+          aliases: ['servicocontratado'],
+          value: nocoTracking.servicoContratado,
+        },
+        {
+          aliases: ['eventosrastreio'],
+          value: {
+            ...existingEvents,
+            currentStepIndex: safeStepIndex,
+            deliveryMode: nocoTracking.deliveryMode,
+            erpStatusCode: isConfirmed
+              ? 'ENTREGA_CONFIRMADA_CLIENTE'
+              : nocoTracking.stepDef.code,
+            erpStatusLabel: isConfirmed
+              ? 'Pedido entregue'
+              : nocoTracking.stepDef.label,
+            shippingAddress,
+            timeline,
+          },
+        },
+      ]);
+
+      invalidateCustomerCaches();
+
+      res.json({
+        ok: true,
+        id,
+        currentStepIndex: safeStepIndex,
+        status: isConfirmed ? 'Pedido entregue' : nocoTracking.stepDef.label,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 nocodbRouter.post(
   '/pedidos/:id/confirmar-entrega',
@@ -3496,64 +3949,252 @@ nocodbRouter.post(
         return;
       }
 
-      const allowed = await verifyOrderOwnershipIfProvided(
-        id,
-        req.body?.customerId,
-        req.body?.customerEmail
-      );
-      if (!allowed) {
-        res.status(403).json({ error: 'Acesso negado a este pedido.' });
-        return;
-      }
-
       const existingEvents = parseJsonSafe<Record<string, unknown>>(
         readField(existingRow, meta, ['eventosrastreio']),
         {}
       );
+
+      const ownership = await verifyOrderOwnership(
+        id,
+        existingEvents,
+        req.body?.customerId,
+        req.body?.customerEmail
+      );
+      if (!ownership.allowed) {
+        res.status(ownership.status).json({
+          error:
+            ownership.status === 401
+              ? 'Identificação do cliente obrigatória para confirmar o recebimento.'
+              : 'Acesso negado a este pedido.',
+        });
+        return;
+      }
+
       const createdAt = String(
         readField(existingRow, meta, ['datapedido', 'CreatedAt']) ??
           new Date().toISOString()
       );
-      const deliveredIdx = ORDER_TIMELINE_STEPS.length - 1;
-      const incomingConf = req.body?.deliveryConfirmation;
-      const confirmedAt = sanitizeString(
-        incomingConf?.confirmedAt,
-        60
-      ) || new Date().toISOString();
+      const orderCode =
+        sanitizeString(
+          String(
+            readField(existingRow, meta, [
+              'numeropedido',
+              'idpedidoexterno',
+              'codigo',
+            ]) ?? ''
+          ),
+          40
+        ) || `IE-${id}`;
 
-      const deliveryConfirmation = {
-        confirmed: true as const,
-        statusLabel: 'Entrega confirmada pelo cliente' as const,
+      const linkedClients = await listLinkedRecords({
+        sourceTable: 'pedidos',
+        sourceRecordId: id,
+        targetTable: 'clientes',
+        linkAliasHints: ['cliente', 'clientes'],
+        limit: 1,
+      });
+      const clientesMeta = await getTableMeta('clientes');
+      const clientRow = linkedClients[0];
+      const ownerCustomerId =
+        (clientRow ? getRecordPk(clientRow, clientesMeta) : '') ||
+        sanitizeString(req.body?.customerId, 64);
+      const ownerCustomerEmail =
+        (clientRow
+          ? sanitizeString(
+              String(
+                readField(clientRow, clientesMeta, [
+                  'email',
+                  'emailcliente',
+                  'mail',
+                ]) ?? ''
+              ),
+              160
+            )
+          : '') ||
+        sanitizeString(
+          String(
+            (existingEvents.customerSnapshot as { email?: string } | undefined)
+              ?.email ?? req.body?.customerEmail ?? ''
+          ),
+          160
+        );
+      const ownerCustomerName = sanitizeString(
+        String(
+          (existingEvents.customerSnapshot as { name?: string } | undefined)
+            ?.name ?? 'Cliente'
+        ),
+        140
+      );
+      const ownerCustomerPhone = sanitizeString(
+        String(
+          (existingEvents.customerSnapshot as { phone?: string } | undefined)
+            ?.phone ?? ''
+        ),
+        40
+      );
+
+      const shippingAddress = await resolveOrderAddress(id, existingEvents);
+      const persMeta = await getTableMeta('personalizacoes').catch(() => null);
+      const pagMeta = await getTableMeta('pagamentos').catch(() => null);
+
+      const existingConf = existingEvents.deliveryConfirmation as
+        | Partial<OrderDeliveryConfirmation>
+        | undefined;
+      if (existingConf?.confirmed === true) {
+        const hydratedExisting = await hydrateOrderRow(
+          existingRow,
+          meta,
+          persMeta,
+          pagMeta,
+          ownerCustomerId,
+          ownerCustomerEmail
+        );
+        res.json({
+          ok: true,
+          id,
+          deliveryConfirmation: hydratedExisting.deliveryConfirmation,
+          order: hydratedExisting,
+        });
+        return;
+      }
+
+      // Timestamp exato registrado no servidor para NocoDB + ERP/WMS
+      const confirmedAt = new Date().toISOString();
+      const nocoTracking = mapTrackingToNocoStatus(true, shippingAddress);
+      const dispatchDef = getErpDefinitionByStep(0, shippingAddress);
+
+      const basePreparedPayload = buildErpDeliveryConfirmationPayload(
+        {
+          id,
+          code: orderCode,
+          customerId: ownerCustomerId,
+          customerSnapshot: {
+            name: ownerCustomerName,
+            email: ownerCustomerEmail,
+            phone: ownerCustomerPhone,
+          },
+          shippingAddress,
+        },
         confirmedAt,
-        previousStatus: sanitizeString(incomingConf?.previousStatus, 80) || 'Entregue',
-        erpSyncStatus: 'pending_erp_connection' as const,
-        erpPreparedPayload:
-          incomingConf?.erpPreparedPayload &&
-          typeof incomingConf.erpPreparedPayload === 'object'
-            ? incomingConf.erpPreparedPayload
-            : {},
+        'pending_erp_connection'
+      );
+
+      const erpDispatch = await dispatchDeliveryConfirmationToErpWebhook(
+        basePreparedPayload
+      );
+      const erpSyncStatus = erpDispatch.synced
+        ? ('synced' as const)
+        : ('pending_erp_connection' as const);
+
+      const erpPreparedPayload = buildErpDeliveryConfirmationPayload(
+        {
+          id,
+          code: orderCode,
+          customerId: ownerCustomerId,
+          customerSnapshot: {
+            name: ownerCustomerName,
+            email: ownerCustomerEmail,
+            phone: ownerCustomerPhone,
+          },
+          shippingAddress,
+        },
+        confirmedAt,
+        erpSyncStatus
+      );
+
+      const deliveryConfirmation: OrderDeliveryConfirmation = {
+        confirmed: true,
+        statusLabel: 'Pedido entregue',
+        confirmedAt,
+        previousStatus: dispatchDef.label,
+        erpSyncStatus,
+        ...(erpDispatch.syncedAt ? { erpSyncedAt: erpDispatch.syncedAt } : {}),
+        ...(erpDispatch.referenceId
+          ? { erpReferenceId: erpDispatch.referenceId }
+          : {}),
+        erpPreparedPayload,
       };
+
+      const updatedTimeline = buildErpTimelineFromStep(
+        1,
+        createdAt,
+        deliveryConfirmation,
+        'customer_confirmation',
+        existingEvents.timeline as Order['timeline'] | undefined,
+        shippingAddress
+      );
+
+      const existingErpPayload =
+        existingEvents.erpPayload &&
+        typeof existingEvents.erpPayload === 'object'
+          ? (existingEvents.erpPayload as Record<string, unknown>)
+          : {};
+
+      const existingObs = String(
+        readField(existingRow, meta, ['observacoes']) ?? ''
+      ).trim();
+      const confirmationAuditLine = `Recebimento confirmado pelo cliente em ${confirmedAt} · Status: Pedido entregue`;
+      const nextObs = existingObs
+        ? `${existingObs} | ${confirmationAuditLine}`
+        : confirmationAuditLine;
 
       await updateRecord('pedidos', id, [
         { aliases: ['status'], value: 'Entregue' },
         { aliases: ['statusentrega'], value: 'Entregue' },
+        { aliases: ['dataentrega'], value: confirmedAt },
+        {
+          aliases: ['servicocontratado'],
+          value: nocoTracking.servicoContratado,
+        },
+        { aliases: ['observacoes'], value: nextObs.slice(0, 50_000) },
         {
           aliases: ['eventosrastreio'],
           value: {
             ...existingEvents,
-            currentStepIndex: deliveredIdx,
-            timeline: buildTimeline(deliveredIdx, createdAt),
+            currentStepIndex: 1,
+            deliveryMode: nocoTracking.deliveryMode,
+            erpStatusCode: 'ENTREGA_CONFIRMADA_CLIENTE',
+            erpStatusLabel: 'Pedido entregue',
+            shippingAddress,
+            timeline: updatedTimeline,
             deliveryConfirmation,
+            erpPayload: {
+              ...existingErpPayload,
+              integrationStatus: erpSyncStatus,
+              deliveryConfirmation: erpPreparedPayload,
+            },
           },
         },
       ]);
 
-      invalidateCustomerCaches();
+      await syncOrderDeliveryToEntregasTable({
+        orderId: id,
+        orderCode,
+        addressId: shippingAddress.id,
+        addressSummary: shippingAddress,
+        isConfirmed: true,
+        eventTimestampIso: confirmedAt,
+      });
+
+      invalidateCustomerCaches(ownerCustomerEmail, ownerCustomerId);
+
+      const { record: updatedRow } = await getRecordByPk('pedidos', id);
+      const hydratedUpdatedOrder = updatedRow
+        ? await hydrateOrderRow(
+            updatedRow,
+            meta,
+            persMeta,
+            pagMeta,
+            ownerCustomerId,
+            ownerCustomerEmail
+          )
+        : undefined;
 
       res.json({
         ok: true,
         id,
         deliveryConfirmation,
+        ...(hydratedUpdatedOrder ? { order: hydratedUpdatedOrder } : {}),
       });
     } catch (err) {
       next(err);
@@ -3586,32 +4227,34 @@ nocodbRouter.post(
         return;
       }
 
-      const allowed = await verifyOrderOwnershipIfProvided(
-        id,
-        req.body?.customerId,
-        req.body?.customerEmail
-      );
-      if (!allowed) {
-        res.status(403).json({ error: 'Acesso negado a este pedido.' });
-        return;
-      }
-
       const existingEvents = parseJsonSafe<Record<string, unknown>>(
         readField(existingRow, meta, ['eventosrastreio']),
         {}
       );
+
+      const ownership = await verifyOrderOwnership(
+        id,
+        existingEvents,
+        req.body?.customerId,
+        req.body?.customerEmail
+      );
+      if (!ownership.allowed) {
+        res.status(ownership.status).json({
+          error:
+            ownership.status === 401
+              ? 'Identificação do cliente obrigatória para avaliar o pedido.'
+              : 'Acesso negado a este pedido.',
+        });
+        return;
+      }
+
       const existingConf = existingEvents.deliveryConfirmation as
         | { confirmed?: boolean }
         | undefined;
-      const statusText = String(
-        readField(existingRow, meta, ['status']) ?? ''
-      )
-        .trim()
-        .toLowerCase();
 
-      if (!existingConf?.confirmed && !statusText.includes('entregue')) {
+      if (!existingConf?.confirmed) {
         res.status(400).json({
-          error: 'Confirme a entrega do pedido antes de enviar sua avaliação.',
+          error: 'Confirme o recebimento do pedido antes de enviar sua avaliação.',
         });
         return;
       }

@@ -248,9 +248,14 @@ export const apiClient = {
     payload: {
       customerId?: string;
       customerEmail?: string;
-      deliveryConfirmation: OrderDeliveryConfirmation;
+      deliveryConfirmation?: OrderDeliveryConfirmation;
     }
-  ): Promise<{ ok: boolean; id: string; deliveryConfirmation: OrderDeliveryConfirmation }> {
+  ): Promise<{
+    ok: boolean;
+    id: string;
+    deliveryConfirmation: OrderDeliveryConfirmation;
+    order?: Order;
+  }> {
     return apiFetch(
       `/api/pedidos/${encodeURIComponent(orderId)}/confirmar-entrega`,
       {

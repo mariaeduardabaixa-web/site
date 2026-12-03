@@ -93,6 +93,26 @@ export default function App() {
             BAG_SIZES[id] = { ...BAG_SIZES[id], ...res.sizes[id] };
           }
         });
+        setCartItems((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            const canonicalPrice = BAG_SIZES[item.configuration?.size]?.price;
+            if (
+              typeof canonicalPrice === 'number' &&
+              canonicalPrice > 0 &&
+              item.unitPrice !== canonicalPrice
+            ) {
+              changed = true;
+              return { ...item, unitPrice: canonicalPrice };
+            }
+            return item;
+          });
+          if (changed) {
+            storageService.saveCart(next);
+            return next;
+          }
+          return prev;
+        });
         setCatalogSyncTick((t) => t + 1);
       })
       .catch(() => {

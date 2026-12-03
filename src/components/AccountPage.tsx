@@ -23,7 +23,6 @@ import {
 import {
   BAG_SIZES,
   COMPLAINT_REASONS,
-  ORDER_TIMELINE_STEPS,
   formatBRL,
 } from '../data/catalog';
 import {
@@ -209,6 +208,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   // Delivery confirmation and order review
   const [confirmDeliveryOrder, setConfirmDeliveryOrder] =
     useState<Order | null>(null);
+  const [confirmingDeliveryBusy, setConfirmingDeliveryBusy] = useState(false);
+  const [confirmDeliveryError, setConfirmDeliveryError] = useState<string | null>(
+    null
+  );
   const [reviewModalOrder, setReviewModalOrder] = useState<Order | null>(null);
   const [reviewStars, setReviewStars] = useState<number>(0);
   const [reviewHoverStars, setReviewHoverStars] = useState<number>(0);
@@ -230,10 +233,14 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   }, [initialTab]);
 
   useEffect(() => {
-    if (highlightedOrderId) {
+    if (highlightedOrderId && orders.some((o) => o.id === highlightedOrderId)) {
       setSelectedOrderId(highlightedOrderId);
+    } else {
+      setSelectedOrderId((prev) =>
+        prev && orders.some((o) => o.id === prev) ? prev : (orders[0]?.id ?? null)
+      );
     }
-  }, [highlightedOrderId]);
+  }, [customer?.id, highlightedOrderId, orders]);
 
   // Synchronize loyalty card state from NocoDB when viewing Account Area
   useEffect(() => {
@@ -270,13 +277,14 @@ export const AccountPage: React.FC<AccountPageProps> = ({
       setMobileExpandedStep(null);
       return;
     }
+    const totalSteps = Math.max(1, selectedOrder.timeline.length);
     const activeNum = Math.min(
-      ORDER_TIMELINE_STEPS.length,
+      totalSteps,
       Math.max(1, selectedOrder.currentStepIndex + 1)
     );
     setInspectedStepNumber(activeNum);
     setMobileExpandedStep(activeNum);
-  }, [selectedOrder?.id, selectedOrder?.currentStepIndex]);
+  }, [selectedOrder?.id, selectedOrder?.currentStepIndex, selectedOrder?.timeline.length]);
 
   const scrollToSection = (target: 'tracking' | 'details') => {
     window.requestAnimationFrame(() => {
@@ -682,33 +690,57 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   };
 
   const handleConfirmDelivery = async (order: Order) => {
-    const result = storageService.confirmOrderDelivery(order.id);
-    setConfirmDeliveryOrder(null);
+    setConfirmDeliveryError(null);
+    setConfirmingDeliveryBusy(true);
 
-    if (!result.order) return;
+    try {
+      let updatedOrder: Order | null = null;
+      let alreadyConfirmed = Boolean(order.deliveryConfirmation?.confirmed);
 
-    if (!result.alreadyConfirmed && result.order.deliveryConfirmation) {
       try {
-        await apiClient.confirmDelivery(result.order.id, {
+        const res = await apiClient.confirmDelivery(order.id, {
           customerId: customer?.id,
           customerEmail: customer?.email,
-          deliveryConfirmation: result.order.deliveryConfirmation,
         });
-      } catch {
-        // Mantém confirmação persistida localmente quando offline
+        if (res.order) {
+          updatedOrder = storageService.upsertOrderFromServer(res.order);
+        } else {
+          const synced = storageService.confirmOrderDelivery(
+            order.id,
+            res.deliveryConfirmation
+          );
+          updatedOrder = synced.order;
+        }
+      } catch (err) {
+        if (!isNocoNotConfiguredError(err)) {
+          setConfirmDeliveryError(
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível confirmar o recebimento no momento. Tente novamente.'
+          );
+          return;
+        }
+        const localResult = storageService.confirmOrderDelivery(order.id);
+        updatedOrder = localResult.order;
+        alreadyConfirmed = localResult.alreadyConfirmed;
       }
 
-      if (!result.order.review) {
+      setConfirmDeliveryOrder(null);
+      setConfirmDeliveryError(null);
+
+      if (updatedOrder && !alreadyConfirmed && !updatedOrder.review) {
         setReviewStars(0);
         setReviewHoverStars(0);
         setReviewComment('');
         setReviewError(null);
         setReviewThankYou(null);
-        setReviewModalOrder(result.order);
+        setReviewModalOrder(updatedOrder);
       }
-    }
 
-    onOrdersChange();
+      onOrdersChange();
+    } finally {
+      setConfirmingDeliveryBusy(false);
+    }
   };
 
   const openOrderReview = (order: Order) => {
@@ -843,10 +875,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     isDeliveryConfirmed: boolean
   ) => {
     const isCurrent = !isDeliveryConfirmed && step.step === currentStepNumber;
-    const stateLabel = step.completed
-      ? 'Concluída'
-      : isCurrent
-        ? 'Etapa atual'
+    const stateLabel = isCurrent
+      ? 'Etapa atual'
+      : step.completed
+        ? 'Concluída'
         : 'Aguardando';
 
     return (
@@ -1521,15 +1553,19 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                         );
                         const canConfirmReceipt =
                           canCustomerConfirmDelivery(selectedOrder);
+                        const totalSteps = Math.max(
+                          1,
+                          selectedOrder.timeline.length
+                        );
                         const completedCount = selectedOrder.timeline.filter(
                           (s) => s.completed
                         ).length;
                         const currentStepNumber = Math.min(
-                          ORDER_TIMELINE_STEPS.length,
+                          totalSteps,
                           Math.max(1, selectedOrder.currentStepIndex + 1)
                         );
                         const progressPercent = Math.round(
-                          (completedCount / ORDER_TIMELINE_STEPS.length) * 100
+                          (completedCount / totalSteps) * 100
                         );
                         const inspectedStep =
                           selectedOrder.timeline.find(
@@ -1539,8 +1575,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                             Math.max(0, currentStepNumber - 1)
                           ];
 
-                        const desktopRow1 = selectedOrder.timeline.slice(0, 7);
-                        const desktopRow2 = selectedOrder.timeline.slice(7, 13);
+                        const desktopRow = selectedOrder.timeline;
 
                         return (
                           <div className="rounded-xl bg-white border border-[#DBD6BE]/80 p-5 sm:p-6 space-y-8">
@@ -1565,7 +1600,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                   selectedOrder.deliveryConfirmation
                                     ?.confirmedAt && (
                                     <p className="text-xs text-[#5A606B]">
-                                      Entrega confirmada em{' '}
+                                      Recebimento confirmado em{' '}
                                       <span className="font-mono text-[#181A1F]">
                                         {formatDateTimeBR(
                                           selectedOrder.deliveryConfirmation
@@ -1580,13 +1615,14 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                 {canConfirmReceipt && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setConfirmDeliveryOrder(selectedOrder)
-                                    }
+                                    onClick={() => {
+                                      setConfirmDeliveryError(null);
+                                      setConfirmDeliveryOrder(selectedOrder);
+                                    }}
                                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#536895] text-white text-xs sm:text-sm font-semibold hover:bg-[#41547D] transition-colors whitespace-nowrap"
                                   >
                                     <PackageCheck className="w-4 h-4" />
-                                    <span>Confirmar entrega</span>
+                                    <span>Confirmar recebimento</span>
                                   </button>
                                 )}
 
@@ -1605,7 +1641,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                               </div>
                             </div>
 
-                            {/* Acompanhamento das 13 etapas em linha do tempo conectada */}
+                            {/* Acompanhamento das 2 etapas em linha do tempo conectada */}
                             <div
                               ref={trackingSectionRef}
                               id="acompanhamento-pedido"
@@ -1616,8 +1652,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                   Acompanhamento do pedido
                                 </h2>
                                 <span className="text-xs text-[#5A606B] tabular-nums">
-                                  Etapa {completedCount} de{' '}
-                                  {ORDER_TIMELINE_STEPS.length} ·{' '}
+                                  Etapa {completedCount} de {totalSteps} ·{' '}
                                   {currentStatus}
                                 </span>
                               </div>
@@ -1637,28 +1672,27 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                 />
                               </div>
 
-                              {/* Desktop / Tablet: Linha do tempo horizontal conectada em 2 faixas */}
+                              {/* Desktop / Tablet: Linha do tempo horizontal conectada */}
                               <div className="hidden md:block space-y-6 pt-1">
-                                {[desktopRow1, desktopRow2].map(
-                                  (rowSteps, rowIdx) => (
-                                    <div key={rowIdx} className="relative">
-                                      <div
-                                        className="grid gap-2"
-                                        style={{
-                                          gridTemplateColumns: `repeat(${rowSteps.length}, minmax(0, 1fr))`,
-                                        }}
-                                      >
-                                        {rowSteps.map((step, idx) => {
-                                          const isCurrent =
-                                            !isDeliveryConfirmed &&
-                                            step.step === currentStepNumber;
-                                          const isInspected =
-                                            inspectedStep?.step === step.step;
-                                          const hasNext =
-                                            idx < rowSteps.length - 1;
-                                          const nextStepCompleted =
-                                            hasNext &&
-                                            rowSteps[idx + 1]?.completed;
+                                {[desktopRow].map((rowSteps, rowIdx) => (
+                                  <div key={rowIdx} className="relative">
+                                    <div
+                                      className="grid gap-2"
+                                      style={{
+                                        gridTemplateColumns: `repeat(${rowSteps.length}, minmax(0, 1fr))`,
+                                      }}
+                                    >
+                                      {rowSteps.map((step, idx) => {
+                                        const isCurrent =
+                                          !isDeliveryConfirmed &&
+                                          step.step === currentStepNumber;
+                                        const isInspected =
+                                          inspectedStep?.step === step.step;
+                                        const hasNext =
+                                          idx < rowSteps.length - 1;
+                                        const nextStepCompleted =
+                                          hasNext &&
+                                          rowSteps[idx + 1]?.completed;
 
                                           return (
                                             <div
@@ -1833,10 +1867,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                             <p>
                                               Status:{' '}
                                               <strong className="text-[#181A1F]">
-                                                {step.completed
-                                                  ? 'Concluída'
-                                                  : isCurrent
-                                                    ? 'Etapa atual'
+                                                {isCurrent
+                                                  ? 'Etapa atual'
+                                                  : step.completed
+                                                    ? 'Concluída'
                                                     : 'Aguardando'}
                                               </strong>
                                             </p>
@@ -2380,7 +2414,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
         )}
       </main>
 
-      {/* Modal de confirmação de entrega do pedido */}
+      {/* Modal de confirmação de recebimento do pedido */}
       {confirmDeliveryOrder && (
         <div
           role="dialog"
@@ -2398,14 +2432,18 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   id="confirm-delivery-title"
                   className="text-base font-semibold text-[#181A1F]"
                 >
-                  Confirmar entrega
+                  Confirmar recebimento
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setConfirmDeliveryOrder(null)}
+                disabled={confirmingDeliveryBusy}
+                onClick={() => {
+                  setConfirmDeliveryError(null);
+                  setConfirmDeliveryOrder(null);
+                }}
                 aria-label="Fechar confirmação"
-                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF8F4]"
+                className="p-1 rounded-lg text-[#5A606B] hover:bg-[#FAF8F4] disabled:opacity-50"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2420,25 +2458,44 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 ?
               </p>
               <p className="text-xs text-[#5A606B]">
-                Ao confirmar, o pedido será registrado como{' '}
-                <strong>entregue</strong> e você poderá avaliar sua experiência.
+                Ao confirmar, o status será atualizado para{' '}
+                <strong>Pedido entregue</strong> e ficará registrado com data e
+                horário no sistema.
               </p>
             </div>
+
+            {confirmDeliveryError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {confirmDeliveryError}
+              </p>
+            )}
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setConfirmDeliveryOrder(null)}
-                className="px-4 py-2 rounded-lg border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F]"
+                disabled={confirmingDeliveryBusy}
+                onClick={() => {
+                  setConfirmDeliveryError(null);
+                  setConfirmDeliveryOrder(null);
+                }}
+                className="px-4 py-2 rounded-lg border border-[#DBD6BE] bg-white text-xs font-medium text-[#5A606B] hover:text-[#181A1F] disabled:opacity-50"
               >
                 Cancelar
               </button>
               <button
                 type="button"
+                disabled={confirmingDeliveryBusy}
                 onClick={() => handleConfirmDelivery(confirmDeliveryOrder)}
-                className="px-4 py-2 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#536895] text-white text-xs font-semibold hover:bg-[#41547D] transition-colors disabled:opacity-60"
               >
-                Confirmar entrega
+                {confirmingDeliveryBusy && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <span>
+                  {confirmingDeliveryBusy
+                    ? 'Confirmando...'
+                    : 'Confirmar recebimento'}
+                </span>
               </button>
             </div>
           </div>

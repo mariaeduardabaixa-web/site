@@ -34,13 +34,19 @@ const KEYS = {
 };
 
 interface DemoErpOverlayState {
+  customerId?: string;
+  orderId?: string;
   currentStepIndex?: number;
   deliveryConfirmation?: OrderDeliveryConfirmation;
   review?: OrderReview;
 }
 
-function getOverlayKey(order: Pick<Order, 'id' | 'code'>): string {
-  return order.code || order.id;
+function getOverlayKey(
+  order: Pick<Order, 'id' | 'code' | 'customerId'>
+): string {
+  const safeCust = String(order.customerId || '').trim();
+  const safeOrd = String(order.id || order.code || '').trim();
+  return `${safeCust}::${safeOrd}`;
 }
 
 function readDemoErpOverlayMap(): Record<string, DemoErpOverlayState> {
@@ -48,14 +54,16 @@ function readDemoErpOverlayMap(): Record<string, DemoErpOverlayState> {
 }
 
 function writeDemoErpOverlay(
-  order: Pick<Order, 'id' | 'code'>,
-  patch: DemoErpOverlayState
+  order: Pick<Order, 'id' | 'code' | 'customerId'>,
+  patch: Omit<DemoErpOverlayState, 'customerId' | 'orderId'>
 ): void {
   const map = readDemoErpOverlayMap();
   const key = getOverlayKey(order);
   map[key] = {
     ...(map[key] ?? {}),
     ...patch,
+    customerId: order.customerId,
+    orderId: order.id,
   };
   safeWrite(KEYS.DEMO_ERP_STATE, map);
 }
@@ -65,21 +73,26 @@ function applyOverlayAndNormalize(
   overlayMap: Record<string, DemoErpOverlayState>
 ): Order {
   const normalized = normalizeOrderForErpView(rawOrder);
-  const overlay =
-    overlayMap[normalized.code] ?? overlayMap[normalized.id] ?? undefined;
-  if (!overlay) return normalized;
+  const overlay = overlayMap[getOverlayKey(normalized)];
+  if (
+    !overlay ||
+    overlay.customerId !== normalized.customerId ||
+    overlay.orderId !== normalized.id
+  ) {
+    return normalized;
+  }
 
-  const mergedStep =
-    typeof overlay.currentStepIndex === 'number'
-      ? Math.max(normalized.currentStepIndex, overlay.currentStepIndex)
-      : normalized.currentStepIndex;
   const mergedConfirmation =
-    normalized.deliveryConfirmation ?? overlay.deliveryConfirmation;
+    normalized.deliveryConfirmation?.confirmed
+      ? normalized.deliveryConfirmation
+      : overlay.deliveryConfirmation?.confirmed
+        ? overlay.deliveryConfirmation
+        : undefined;
   const mergedReview = normalized.review ?? overlay.review;
 
   return normalizeOrderForErpView({
     ...normalized,
-    currentStepIndex: mergedStep,
+    currentStepIndex: mergedConfirmation ? 1 : 0,
     deliveryConfirmation: mergedConfirmation,
     review: mergedReview,
   });
@@ -107,14 +120,16 @@ export function createTimelineFromStep(
   activeStepIndex: number,
   createdAtIso: string,
   deliveryConfirmation?: OrderDeliveryConfirmation,
-  existingTimeline?: OrderTimelineEntry[]
+  existingTimeline?: OrderTimelineEntry[],
+  shippingAddress?: Order['shippingAddress']
 ): OrderTimelineEntry[] {
   return buildErpTimelineFromStep(
     activeStepIndex,
     createdAtIso,
     deliveryConfirmation,
-    'erp_wms_demo',
-    existingTimeline
+    'erp_wms_sync',
+    existingTimeline,
+    shippingAddress
   );
 }
 
@@ -272,9 +287,15 @@ export const storageService = {
     orderInput: Omit<Order, 'erpPayload' | 'timeline' | 'currentStepIndex'>
   ): Order {
     const orders = this.getAllOrders();
-    const initialStep = 0; // 'Pedido recebido'
-    const def = getErpDefinitionByStep(initialStep);
-    const timeline = createTimelineFromStep(initialStep, orderInput.createdAt);
+    const initialStep = 0;
+    const def = getErpDefinitionByStep(initialStep, orderInput.shippingAddress);
+    const timeline = createTimelineFromStep(
+      initialStep,
+      orderInput.createdAt,
+      undefined,
+      undefined,
+      orderInput.shippingAddress
+    );
     const baseOrder: Omit<Order, 'erpPayload'> = {
       ...orderInput,
       currentStepIndex: initialStep,
@@ -282,10 +303,10 @@ export const storageService = {
       erpStatusLabel: def.label,
       timeline,
     };
-    const fullOrder: Order = {
+    const fullOrder = normalizeOrderForErpView({
       ...baseOrder,
       erpPayload: buildErpOrderPayload(baseOrder),
-    };
+    });
     orders.unshift(fullOrder);
     safeWrite(KEYS.ORDERS, orders);
     return fullOrder;
@@ -295,42 +316,18 @@ export const storageService = {
     const orders = this.getAllOrders();
     const idx = orders.findIndex((o) => o.id === orderId);
     if (idx < 0) return null;
-
-    const current = orders[idx];
-    if (current.deliveryConfirmation?.confirmed) {
-      return current;
-    }
-
-    const nextStep = Math.min(
-      ORDER_TIMELINE_STEPS.length - 1,
-      current.currentStepIndex + 1
-    );
-    const def = getErpDefinitionByStep(nextStep);
-    const updatedOrder: Order = {
-      ...current,
-      currentStepIndex: nextStep,
-      erpStatusCode: def.code,
-      erpStatusLabel: def.label,
-      timeline: createTimelineFromStep(
-        nextStep,
-        current.createdAt,
-        current.deliveryConfirmation,
-        current.timeline
-      ),
-    };
-
-    orders[idx] = updatedOrder;
-    safeWrite(KEYS.ORDERS, orders);
-    writeDemoErpOverlay(updatedOrder, { currentStepIndex: nextStep });
-    return updatedOrder;
+    // O pedido nunca avança automaticamente para "Pedido entregue" sem confirmação do cliente
+    return normalizeOrderForErpView(orders[idx]);
   },
 
   /**
-   * Registra a confirmação de recebimento feita pelo cliente (regra: permitido
-   * apenas quando em "Saiu para entrega" ou "Entregue", nunca duplicado).
-   * Prepara o payload de comunicação futura com o ERP/WMS sem enviar chamada externa.
+   * Registra a confirmação de recebimento feita pelo próprio cliente,
+   * atualizando o status do pedido para "Pedido entregue" com data e horário exatos.
    */
-  confirmOrderDelivery(orderId: string): {
+  confirmOrderDelivery(
+    orderId: string,
+    serverConfirmation?: OrderDeliveryConfirmation
+  ): {
     order: Order | null;
     alreadyConfirmed: boolean;
     syncMessage?: string;
@@ -341,23 +338,23 @@ export const storageService = {
       return { order: null, alreadyConfirmed: false };
     }
 
-    const current = orders[idx];
-    if (current.deliveryConfirmation?.confirmed) {
+    const current = normalizeOrderForErpView(orders[idx]);
+    if (current.deliveryConfirmation?.confirmed && !serverConfirmation) {
       return { order: current, alreadyConfirmed: true };
     }
 
-    if (!canCustomerConfirmDelivery(current)) {
+    if (!canCustomerConfirmDelivery(current) && !serverConfirmation) {
       return { order: current, alreadyConfirmed: false };
     }
 
-    const confirmedAtIso = new Date().toISOString();
-    const erpPreparedPayload = buildErpDeliveryConfirmationPayload(
-      current,
-      confirmedAtIso
-    );
+    const confirmedAtIso =
+      serverConfirmation?.confirmedAt || new Date().toISOString();
+    const erpPreparedPayload =
+      serverConfirmation?.erpPreparedPayload ??
+      buildErpDeliveryConfirmationPayload(current, confirmedAtIso);
     const syncResult = queueDeliveryConfirmationForErpSync(erpPreparedPayload);
 
-    const confirmation: OrderDeliveryConfirmation = {
+    const confirmation: OrderDeliveryConfirmation = serverConfirmation ?? {
       confirmed: true,
       statusLabel: CLIENT_DELIVERY_CONFIRMED_STATUS,
       confirmedAt: confirmedAtIso,
@@ -366,10 +363,11 @@ export const storageService = {
       erpPreparedPayload,
     };
 
-    const deliveredStepIndex = ORDER_TIMELINE_STEPS.length - 1;
+    const deliveredStepIndex = 1;
 
-    const updatedOrder: Order = {
+    const updatedOrder = normalizeOrderForErpView({
       ...current,
+      orderStatus: 'Entregue',
       currentStepIndex: deliveredStepIndex,
       erpStatusCode: 'ENTREGA_CONFIRMADA_CLIENTE',
       erpStatusLabel: CLIENT_DELIVERY_CONFIRMED_STATUS,
@@ -378,10 +376,11 @@ export const storageService = {
         deliveredStepIndex,
         current.createdAt,
         confirmation,
-        'erp_wms_demo',
-        current.timeline
+        'customer_confirmation',
+        current.timeline,
+        current.shippingAddress
       ),
-    };
+    });
 
     orders[idx] = updatedOrder;
     safeWrite(KEYS.ORDERS, orders);
@@ -461,7 +460,9 @@ export const storageService = {
     const normalized = applyOverlayAndNormalize(order, overlayMap);
     const orders = this.getAllOrders();
     const idx = orders.findIndex(
-      (o) => o.id === normalized.id || o.code === normalized.code
+      (o) =>
+        o.customerId === normalized.customerId &&
+        (o.id === normalized.id || o.code === normalized.code)
     );
     if (idx >= 0) {
       orders[idx] = normalized;
@@ -469,6 +470,13 @@ export const storageService = {
       orders.unshift(normalized);
     }
     safeWrite(KEYS.ORDERS, orders);
+    if (normalized.deliveryConfirmation?.confirmed) {
+      writeDemoErpOverlay(normalized, {
+        currentStepIndex: 1,
+        deliveryConfirmation: normalized.deliveryConfirmation,
+        review: normalized.review,
+      });
+    }
     return normalized;
   },
 
@@ -476,21 +484,25 @@ export const storageService = {
     const overlayMap = readDemoErpOverlayMap();
     const orders = this.getAllOrders();
     const byKey = new Map<string, Order>();
+    const makeKey = (o: Pick<Order, 'customerId' | 'id' | 'code'>) =>
+      `${o.customerId}::${o.id || o.code}`;
+
     for (const o of orders) {
-      byKey.set(o.code || o.id, o);
+      byKey.set(makeKey(o), o);
     }
     for (const s of serverOrders) {
-      const key = s.code || s.id;
+      const key = makeKey(s);
       const existing = byKey.get(key);
+      const mergedConfirmation = s.deliveryConfirmation?.confirmed
+        ? s.deliveryConfirmation
+        : existing?.deliveryConfirmation?.confirmed
+          ? existing.deliveryConfirmation
+          : undefined;
       const mergedCandidate: Order = existing
         ? {
             ...s,
-            currentStepIndex: Math.max(
-              s.currentStepIndex,
-              existing.currentStepIndex
-            ),
-            deliveryConfirmation:
-              s.deliveryConfirmation ?? existing.deliveryConfirmation,
+            currentStepIndex: mergedConfirmation ? 1 : 0,
+            deliveryConfirmation: mergedConfirmation,
             review: s.review ?? existing.review,
           }
         : s;

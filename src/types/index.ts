@@ -247,37 +247,18 @@ export interface PromotionCalculation {
   loyaltyCouponCode?: string;
 }
 
+export type DeliveryTrackingRegion = 'monte_alto_sp' | 'correios';
+
 export type ErpOrderStatusCode =
-  | 'PEDIDO_RECEBIDO'
-  | 'ANALISE_PERSONALIZACAO'
-  | 'ARTE_AGUARDANDO_APROVACAO'
-  | 'ARTE_APROVADA'
-  | 'SEPARACAO_MATERIAIS'
-  | 'EM_PRODUCAO'
-  | 'INSPECAO_QUALIDADE'
-  | 'EMBALAGEM'
-  | 'PRONTO_PARA_EXPEDICAO'
-  | 'PEDIDO_EXPEDIDO'
-  | 'EM_TRANSPORTE'
   | 'SAIU_PARA_ENTREGA'
-  | 'ENTREGUE'
+  | 'ENVIADO_CORREIOS'
+  | 'PEDIDO_ENTREGUE'
   | 'ENTREGA_CONFIRMADA_CLIENTE';
 
 export type OrderTimelineStatus =
-  | 'Pedido recebido'
-  | 'Análise da personalização'
-  | 'Arte aguardando aprovação'
-  | 'Arte aprovada'
-  | 'Separação de materiais'
-  | 'Em produção'
-  | 'Inspeção de qualidade'
-  | 'Embalagem'
-  | 'Pronto para expedição'
-  | 'Pedido expedido'
-  | 'Em transporte'
   | 'Saiu para entrega'
-  | 'Entregue'
-  | 'Entrega confirmada pelo cliente';
+  | 'Enviado para os Correios'
+  | 'Pedido entregue';
 
 export interface OrderTimelineEntry {
   step: number;
@@ -302,24 +283,29 @@ export interface ErpDeliveryConfirmationPayload {
   schemaVersion: '1.0';
   eventType: 'CUSTOMER_DELIVERY_CONFIRMED';
   targetModule: 'Pedidos de Clientes';
-  integrationStatus: 'pending_erp_connection';
+  integrationStatus: 'synced' | 'pending_erp_connection';
   orderId: string;
   orderReference: string;
   customerId: string;
   customerEmail: string;
+  deliveryMode: DeliveryTrackingRegion;
+  shippingCity: string;
+  shippingState: string;
   previousStatus: OrderTimelineStatus;
   previousErpCode: ErpOrderStatusCode;
-  newStatus: 'Entrega confirmada pelo cliente';
+  newStatus: 'Pedido entregue';
   newErpCode: 'ENTREGA_CONFIRMADA_CLIENTE';
   confirmedAt: string;
 }
 
 export interface OrderDeliveryConfirmation {
   confirmed: true;
-  statusLabel: 'Entrega confirmada pelo cliente';
+  statusLabel: 'Pedido entregue';
   confirmedAt: string;
   previousStatus: OrderTimelineStatus;
-  erpSyncStatus: 'pending_erp_connection';
+  erpSyncStatus: 'synced' | 'pending_erp_connection';
+  erpSyncedAt?: string;
+  erpReferenceId?: string;
   erpPreparedPayload: ErpDeliveryConfirmationPayload;
 }
 
@@ -364,8 +350,10 @@ export interface Order {
     loyaltyDiscountAmount?: number;
   };
   orderStatus?: string;
+  paymentStatusNoco?: string;
   payment: OrderPaymentInfo;
-  currentStepIndex: number; // 0..12 across the 13 ERP/WMS stages
+  deliveryMode?: DeliveryTrackingRegion;
+  currentStepIndex: number; // 0 = active dispatch step, 1 = Pedido entregue (customer confirmed)
   erpStatusCode?: ErpOrderStatusCode;
   erpStatusLabel?: OrderTimelineStatus;
   deliveryConfirmation?: OrderDeliveryConfirmation;
@@ -410,7 +398,7 @@ export interface ComplaintTicket {
 export interface ErpOrderPayload {
   schemaVersion: '1.0';
   targetModule: 'Pedidos de Clientes';
-  integrationStatus: 'pending_erp_connection';
+  integrationStatus: 'synced' | 'pending_erp_connection';
   orderReference: string;
   createdAt: string;
   customer: {

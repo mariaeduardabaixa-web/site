@@ -8,7 +8,8 @@ export type NocoTableKey =
   | 'pagamentos'
   | 'cartaoFidelidade'
   | 'cupons'
-  | 'ocorrencias';
+  | 'ocorrencias'
+  | 'entregas';
 
 export interface NocoColumnMeta {
   id: string;
@@ -60,6 +61,7 @@ const EXTENDED_ENV_TABLE_MAP: Record<NocoTableKey, string> = {
   cartaoFidelidade: 'NOCODB_TABLE_CARTAO_FIDELIDADE',
   cupons: 'NOCODB_TABLE_CUPONS',
   ocorrencias: 'NOCODB_TABLE_OCORRENCIAS',
+  entregas: 'NOCODB_TABLE_ENTREGAS',
 };
 
 const REQUIRED_ENV_VARS = [
@@ -284,6 +286,7 @@ const SEMANTIC_TABLE_NAME_FALLBACKS: Record<NocoTableKey, string[]> = {
   cartaoFidelidade: ['cartaofidelidade', 'cartaofidelidades', 'fidelidade'],
   cupons: ['cupons', 'cupom'],
   ocorrencias: ['ocorrencias', 'ocorrencia'],
+  entregas: ['entregas', 'entrega'],
 };
 
 export async function resolveTableId(tableKey: NocoTableKey): Promise<string> {
@@ -1373,10 +1376,11 @@ export async function inspectAllTables(): Promise<{
     'cartaoFidelidade',
     'cupons',
     'ocorrencias',
+    'entregas',
   ];
 
   const missingOptionalVars = (
-    ['itensPedido', 'cartaoFidelidade', 'cupons', 'ocorrencias'] as NocoTableKey[]
+    ['itensPedido', 'cartaoFidelidade', 'cupons', 'ocorrencias', 'entregas'] as NocoTableKey[]
   )
     .map((k) => EXTENDED_ENV_TABLE_MAP[k])
     .filter((envVar) => !process.env[envVar] || !String(process.env[envVar]).trim());

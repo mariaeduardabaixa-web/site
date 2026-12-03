@@ -15,7 +15,7 @@ export const BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
     id: 'P',
     name: 'Pequena (P)',
     label: 'Pequena',
-    price: 40.88,
+    price: 50.0,
     widthCm: 28,
     heightCm: 32,
     depthCm: 8,
@@ -27,7 +27,7 @@ export const BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
     id: 'M',
     name: 'Média (M)',
     label: 'Média',
-    price: 50.0,
+    price: 66.0,
     widthCm: 35,
     heightCm: 40,
     depthCm: 10,
@@ -39,7 +39,7 @@ export const BAG_SIZES: Record<BagSizeId, BagSizeSpec> = {
     id: 'G',
     name: 'Grande (G)',
     label: 'Grande',
-    price: 59.0,
+    price: 70.0,
     widthCm: 42,
     heightCm: 46,
     depthCm: 12,
@@ -117,24 +117,19 @@ export const STUDIO_FONTS = [
   { id: 'JetBrains Mono', label: 'JetBrains Mono (Técnica)' },
 ];
 
-export const CLIENT_DELIVERY_CONFIRMED_STATUS =
-  'Entrega confirmada pelo cliente' as const;
+export const CLIENT_DELIVERY_CONFIRMED_STATUS = 'Pedido entregue' as const;
 
-export const ORDER_TIMELINE_STEPS: OrderTimelineStatus[] = [
-  'Pedido recebido',
-  'Análise da personalização',
-  'Arte aguardando aprovação',
-  'Arte aprovada',
-  'Separação de materiais',
-  'Em produção',
-  'Inspeção de qualidade',
-  'Embalagem',
-  'Pronto para expedição',
-  'Pedido expedido',
-  'Em transporte',
+export const MONTE_ALTO_TIMELINE_STEPS: OrderTimelineStatus[] = [
   'Saiu para entrega',
-  'Entregue',
+  'Pedido entregue',
 ];
+
+export const CORREIOS_TIMELINE_STEPS: OrderTimelineStatus[] = [
+  'Enviado para os Correios',
+  'Pedido entregue',
+];
+
+export const ORDER_TIMELINE_STEPS: OrderTimelineStatus[] = CORREIOS_TIMELINE_STEPS;
 
 export const COMPLAINT_REASONS: ComplaintReason[] = [
   'Defeito no produto',
