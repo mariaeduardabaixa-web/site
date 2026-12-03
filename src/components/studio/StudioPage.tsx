@@ -39,10 +39,12 @@ import {
   BAG_SIZES,
   BOTTON_TEMPLATES,
   COTTON_COLORS,
+  formatBRL,
   PRINT_CATEGORIES,
   PRINT_GALLERY,
   STUDIO_FONTS,
 } from '../../data/catalog';
+import { getEcobagPromotionalPricing } from '../../services/promotionService';
 import { storageService } from '../../services/storageService';
 import {
   BagConfiguration,
@@ -645,24 +647,46 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               {(['P', 'M', 'G'] as BagSizeId[]).map((sizeId) => {
                 const spec = BAG_SIZES[sizeId];
                 const isSelected = config.size === sizeId;
+                const priceInfo = getEcobagPromotionalPricing(spec.price);
                 return (
                   <button
                     key={sizeId}
                     type="button"
                     onClick={() => handleChangeSize(sizeId)}
-                    className={`w-full flex items-center justify-between px-4 py-3.5 rounded-xl text-left transition-all ${
+                    className={`w-full flex items-center justify-between gap-2 px-4 py-3.5 rounded-xl text-left transition-all ${
                       isSelected
                         ? 'bg-[#536895]/12 ring-1 ring-[#536895]'
                         : 'bg-[#F4F5F7] hover:bg-[#ECEEF2]'
                     }`}
                   >
-                    <div>
+                    <div className="min-w-0 flex-1">
+                      {priceInfo.promoActive && priceInfo.badgeLabel && (
+                        <span className="inline-flex items-center px-2 py-0.5 mb-1 rounded-md bg-[#536895] text-white text-[10px] font-semibold">
+                          {priceInfo.badgeLabel}
+                        </span>
+                      )}
                       <p className="text-xs text-[#5A606B] font-medium">
                         Tamanho personalizado
                       </p>
                       <p className="text-sm font-semibold text-[#181A1F] mt-0.5">
                         {spec.name} ({spec.widthCm} × {spec.heightCm} cm)
                       </p>
+                      <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+                        {priceInfo.promoActive ? (
+                          <>
+                            <span className="text-xs text-[#5A606B] line-through">
+                              {formatBRL(priceInfo.originalPrice)}
+                            </span>
+                            <span className="text-xs font-semibold text-[#536895]">
+                              {formatBRL(priceInfo.promotionalPrice)}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-xs font-semibold text-[#536895]">
+                            {formatBRL(spec.price)}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     {isSelected ? (
                       <Check className="w-4 h-4 text-[#536895] shrink-0" />

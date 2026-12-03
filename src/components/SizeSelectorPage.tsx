@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, ShoppingBag, User } from 'lucide-react';
 import { BAG_SIZES, formatBRL } from '../data/catalog';
+import { getEcobagPromotionalPricing } from '../services/promotionService';
 import { BagSizeId } from '../types';
 import { BrandLogo } from './BrandLogo';
 
@@ -158,6 +159,7 @@ export const SizeSelectorPage: React.FC<SizeSelectorPageProps> = ({
           {(['P', 'M', 'G'] as BagSizeId[]).map((sizeId) => {
             const spec = BAG_SIZES[sizeId];
             const isSelected = selectedSize === sizeId;
+            const priceInfo = getEcobagPromotionalPricing(spec.price);
             return (
               <div
                 key={sizeId}
@@ -178,13 +180,36 @@ export const SizeSelectorPage: React.FC<SizeSelectorPageProps> = ({
               >
                 <EcobagProportionIllustration size={sizeId} />
 
-                <div className="mt-5 flex items-baseline justify-between gap-2">
+                {priceInfo.promoActive && priceInfo.badgeLabel && (
+                  <div className="mt-4">
+                    <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-[#536895] text-white text-[11px] font-semibold">
+                      {priceInfo.badgeLabel}
+                    </span>
+                  </div>
+                )}
+
+                <div
+                  className={`${priceInfo.promoActive ? 'mt-2.5' : 'mt-5'} flex items-baseline justify-between gap-2`}
+                >
                   <h2 className="text-lg font-semibold text-[#181A1F]">
                     {spec.name}
                   </h2>
-                  <span className="text-lg font-semibold text-[#536895] tabular-nums font-mono">
-                    {formatBRL(spec.price)}
-                  </span>
+                  <div className="text-right tabular-nums font-mono">
+                    {priceInfo.promoActive ? (
+                      <div className="flex flex-col items-end">
+                        <span className="text-xs text-[#5A606B] line-through">
+                          {formatBRL(priceInfo.originalPrice)}
+                        </span>
+                        <span className="text-lg font-semibold text-[#536895]">
+                          {formatBRL(priceInfo.promotionalPrice)}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-lg font-semibold text-[#536895]">
+                        {formatBRL(spec.price)}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <p className="mt-1 text-xs text-[#5A606B]">{spec.summary}</p>

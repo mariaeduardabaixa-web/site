@@ -24,7 +24,10 @@ import {
   VALID_BRAZILIAN_UFS,
 } from '../services/cepService';
 import { reconcileLoyaltyState } from '../services/loyaltyService';
-import { calculateOrderPricing } from '../services/promotionService';
+import {
+  calculateOrderPricing,
+  getEcobagPromotionalPricing,
+} from '../services/promotionService';
 import { storageService } from '../services/storageService';
 import {
   Address,
@@ -654,15 +657,27 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       items,
       pricing: {
         subtotal: finalPricing.subtotal,
+        originalSubtotal: finalPricing.originalSubtotal,
+        promotionalSubtotal: finalPricing.promotionalSubtotal,
         discountAmount: finalPricing.discountAmount,
         shippingFee: finalPricing.shippingFee,
         total: finalPricing.total,
         firstPurchasePromoApplied: finalPricing.isEligible,
+        firstPurchaseDiscountAmount: finalPricing.firstPurchaseDiscountAmount,
+        ...(finalPricing.christmasPromoApplied
+          ? {
+              christmasPromoApplied: true,
+              christmasDiscountRate: finalPricing.christmasDiscountRate,
+              christmasDiscountAmount: finalPricing.christmasDiscountAmount,
+              christmasCampaignName: finalPricing.christmasCampaignName,
+            }
+          : {}),
         ...(finalPricing.loyaltyCouponApplied
           ? {
               loyaltyCouponApplied: true,
               loyaltyCouponCode: finalPricing.loyaltyCouponCode,
-              loyaltyDiscountAmount: finalPricing.discountAmount,
+              loyaltyDiscountAmount:
+                finalPricing.loyaltyDiscountAmount ?? finalPricing.discountAmount,
             }
           : {}),
       },
@@ -1189,6 +1204,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               {items.map((item) => {
                 const sizeSpec =
                   BAG_SIZES[item.configuration?.size] ?? BAG_SIZES.M;
+                const priceInfo = getEcobagPromotionalPricing(item.unitPrice);
+                const originalLineTotal = item.unitPrice * item.quantity;
+                const effectiveLineTotal =
+                  priceInfo.effectivePrice * item.quantity;
                 return (
                   <div
                     key={item.id}
@@ -1206,16 +1225,46 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                       </div>
                     )}
                     <div className="min-w-0 flex-1">
+                      {priceInfo.promoActive && priceInfo.badgeLabel && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 mb-0.5 rounded bg-[#536895] text-white text-[9.5px] font-semibold">
+                          {priceInfo.badgeLabel}
+                        </span>
+                      )}
                       <p className="text-xs font-semibold text-[#181A1F] truncate">
                         {sizeSpec.name}
                       </p>
                       <p className="text-[11px] text-[#5A606B]">
-                        Qtd: {item.quantity} × {formatBRL(item.unitPrice)}
+                        Qtd: {item.quantity} ×{' '}
+                        {priceInfo.promoActive ? (
+                          <>
+                            <span className="line-through mr-1">
+                              {formatBRL(priceInfo.originalPrice)}
+                            </span>
+                            <span className="font-semibold text-[#536895]">
+                              {formatBRL(priceInfo.promotionalPrice)}
+                            </span>
+                          </>
+                        ) : (
+                          formatBRL(item.unitPrice)
+                        )}
                       </p>
                     </div>
-                    <span className="text-xs font-semibold font-mono tabular-nums">
-                      {formatBRL(item.unitPrice * item.quantity)}
-                    </span>
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      {priceInfo.promoActive ? (
+                        <>
+                          <div className="text-[10px] text-[#5A606B] line-through">
+                            {formatBRL(originalLineTotal)}
+                          </div>
+                          <div className="text-xs font-semibold text-[#536895]">
+                            {formatBRL(effectiveLineTotal)}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-xs font-semibold">
+                          {formatBRL(originalLineTotal)}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -1249,6 +1298,19 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
               </div>
             )}
 
+            {/* Campanha Promoção Especial de Natal 2027 */}
+            {pricing.christmasPromoApplied && (
+              <div className="rounded-xl border border-[#536895]/30 bg-[#FAF8F4] p-4 space-y-1">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
+                  <Gift className="w-4 h-4 shrink-0" />
+                  <span>15% OFF – Promoção de Natal</span>
+                </div>
+                <p className="text-xs text-[#181A1F]">
+                  Desconto de 15% da Promoção Especial de Natal 2027 aplicado em todas as ecobags (01 a 24/12/2027).
+                </p>
+              </div>
+            )}
+
             {/* Promoção de Primeira Compra (preservada intacta) */}
             {!pricing.loyaltyCouponApplied &&
               (pricing.isEligible ? (
@@ -1278,24 +1340,51 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                 </span>
               </div>
 
-              <div className="flex justify-between">
-                <span className="text-[#5A606B]">
-                  {pricing.loyaltyCouponApplied
-                    ? `2. Cupom fidelidade (-20%)`
-                    : '2. Desconto de 5%'}
-                </span>
-                <span
-                  className={`font-mono font-semibold tabular-nums ${
-                    pricing.discountAmount > 0
-                      ? 'text-[#536895]'
-                      : 'text-[#5A606B]'
-                  }`}
-                >
-                  {pricing.discountAmount > 0
-                    ? `-${formatBRL(pricing.discountAmount)}`
-                    : formatBRL(0)}
-                </span>
-              </div>
+              {pricing.christmasPromoApplied &&
+                (pricing.christmasDiscountAmount ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-[#5A606B]">
+                      15% OFF – Promoção de Natal
+                    </span>
+                    <span className="font-mono font-semibold tabular-nums text-[#536895]">
+                      -{formatBRL(pricing.christmasDiscountAmount ?? 0)}
+                    </span>
+                  </div>
+                )}
+
+              {(() => {
+                const extraDiscountAmount = pricing.loyaltyCouponApplied
+                  ? pricing.loyaltyDiscountAmount ??
+                    (pricing.christmasPromoApplied
+                      ? 0
+                      : pricing.discountAmount)
+                  : pricing.isEligible
+                    ? pricing.firstPurchaseDiscountAmount ??
+                      (pricing.christmasPromoApplied
+                        ? 0
+                        : pricing.discountAmount)
+                    : 0;
+                return (
+                  <div className="flex justify-between">
+                    <span className="text-[#5A606B]">
+                      {pricing.loyaltyCouponApplied
+                        ? '2. Cupom fidelidade (-20%)'
+                        : '2. Desconto de 5%'}
+                    </span>
+                    <span
+                      className={`font-mono font-semibold tabular-nums ${
+                        extraDiscountAmount > 0
+                          ? 'text-[#536895]'
+                          : 'text-[#5A606B]'
+                      }`}
+                    >
+                      {extraDiscountAmount > 0
+                        ? `-${formatBRL(extraDiscountAmount)}`
+                        : formatBRL(0)}
+                    </span>
+                  </div>
+                );
+              })()}
 
               <div className="pt-3 border-t border-[#E5E2D8] flex justify-between items-baseline">
                 <span className="font-semibold text-[#181A1F]">

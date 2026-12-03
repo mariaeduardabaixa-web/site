@@ -2170,23 +2170,78 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                       </span>
                                     </div>
 
-                                    <div className="flex justify-between">
-                                      <span className="text-[#5A606B]">
-                                        {selectedOrder.pricing.loyaltyCouponApplied
-                                          ? `Cupom fidelidade (-20%${
-                                              selectedOrder.pricing.loyaltyCouponCode
-                                                ? ` · ${selectedOrder.pricing.loyaltyCouponCode}`
-                                                : ''
-                                            })`
-                                          : 'Desconto aplicado'}
-                                      </span>
-                                      <span className="font-mono tabular-nums text-[#536895]">
-                                        {selectedOrder.pricing.discountAmount >
-                                        0
-                                          ? `-${formatBRL(selectedOrder.pricing.discountAmount)}`
-                                          : formatBRL(0)}
-                                      </span>
-                                    </div>
+                                    {selectedOrder.pricing
+                                      .christmasPromoApplied ? (
+                                      <>
+                                        {(selectedOrder.pricing
+                                          .christmasDiscountAmount ?? 0) > 0 && (
+                                          <div className="flex justify-between">
+                                            <span className="text-[#5A606B]">
+                                              15% OFF – Promoção de Natal
+                                            </span>
+                                            <span className="font-mono tabular-nums text-[#536895]">
+                                              -
+                                              {formatBRL(
+                                                selectedOrder.pricing
+                                                  .christmasDiscountAmount ?? 0
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {(() => {
+                                          const extraDiscount = Math.max(
+                                            0,
+                                            Math.round(
+                                              (selectedOrder.pricing
+                                                .discountAmount -
+                                                (selectedOrder.pricing
+                                                  .christmasDiscountAmount ??
+                                                  0)) *
+                                                100
+                                            ) / 100
+                                          );
+                                          if (extraDiscount <= 0) return null;
+                                          return (
+                                            <div className="flex justify-between">
+                                              <span className="text-[#5A606B]">
+                                                {selectedOrder.pricing
+                                                  .loyaltyCouponApplied
+                                                  ? `Cupom fidelidade (-20%${
+                                                      selectedOrder.pricing
+                                                        .loyaltyCouponCode
+                                                        ? ` · ${selectedOrder.pricing.loyaltyCouponCode}`
+                                                        : ''
+                                                    })`
+                                                  : 'Desconto 1ª compra (-5%)'}
+                                              </span>
+                                              <span className="font-mono tabular-nums text-[#536895]">
+                                                -{formatBRL(extraDiscount)}
+                                              </span>
+                                            </div>
+                                          );
+                                        })()}
+                                      </>
+                                    ) : (
+                                      <div className="flex justify-between">
+                                        <span className="text-[#5A606B]">
+                                          {selectedOrder.pricing
+                                            .loyaltyCouponApplied
+                                            ? `Cupom fidelidade (-20%${
+                                                selectedOrder.pricing
+                                                  .loyaltyCouponCode
+                                                  ? ` · ${selectedOrder.pricing.loyaltyCouponCode}`
+                                                  : ''
+                                              })`
+                                            : 'Desconto aplicado'}
+                                        </span>
+                                        <span className="font-mono tabular-nums text-[#536895]">
+                                          {selectedOrder.pricing
+                                            .discountAmount > 0
+                                            ? `-${formatBRL(selectedOrder.pricing.discountAmount)}`
+                                            : formatBRL(0)}
+                                        </span>
+                                      </div>
+                                    )}
 
                                     {(selectedOrder.pricing.shippingFee ?? 0) > 0 && (
                                       <div className="flex justify-between">

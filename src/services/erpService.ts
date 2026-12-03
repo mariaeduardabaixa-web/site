@@ -384,10 +384,35 @@ export function buildErpOrderPayload(
     }),
     financials: {
       productsSubtotal: order.pricing.subtotal,
+      ...(typeof order.pricing.originalSubtotal === 'number'
+        ? { originalSubtotal: order.pricing.originalSubtotal }
+        : {}),
+      ...(typeof order.pricing.promotionalSubtotal === 'number'
+        ? { promotionalSubtotal: order.pricing.promotionalSubtotal }
+        : {}),
       discountAmount: order.pricing.discountAmount,
       shippingFee: order.pricing.shippingFee,
       finalTotal: order.pricing.total,
       firstPurchasePromoUsed: order.pricing.firstPurchasePromoApplied,
+      ...(typeof order.pricing.firstPurchaseDiscountAmount === 'number'
+        ? { firstPurchaseDiscountAmount: order.pricing.firstPurchaseDiscountAmount }
+        : {}),
+      ...(order.pricing.christmasPromoApplied
+        ? {
+            christmasPromoApplied: true,
+            christmasDiscountRate: order.pricing.christmasDiscountRate ?? 0.15,
+            christmasDiscountAmount: order.pricing.christmasDiscountAmount ?? 0,
+            christmasCampaignName:
+              order.pricing.christmasCampaignName ??
+              'Promoção Especial de Natal 2027',
+          }
+        : {}),
+      ...(order.pricing.loyaltyCouponApplied
+        ? {
+            loyaltyCouponCode: order.pricing.loyaltyCouponCode,
+            loyaltyDiscountAmount: order.pricing.loyaltyDiscountAmount,
+          }
+        : {}),
     },
     payment: order.payment,
   };

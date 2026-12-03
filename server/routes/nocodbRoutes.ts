@@ -41,6 +41,12 @@ import {
   isMonteAltoSP,
   normalizeOrderForErpView,
 } from '../../src/services/erpService';
+import {
+  CHRISTMAS_2027_DISCOUNT_RATE,
+  CHRISTMAS_2027_PROMO_NAME,
+  getEcobagPromotionalPricing,
+  isChristmas2027PromoActive,
+} from '../../src/services/promotionService';
 import type {
   Address,
   LoyaltyState,
@@ -1589,10 +1595,17 @@ async function hydrateOrderRow(
     shippingAddress?: Partial<Address>;
     pricing?: {
       subtotal?: number;
+      originalSubtotal?: number;
+      promotionalSubtotal?: number;
       discountAmount?: number;
       shippingFee?: number;
       total?: number;
       firstPurchasePromoApplied?: boolean;
+      firstPurchaseDiscountAmount?: number;
+      christmasPromoApplied?: boolean;
+      christmasDiscountRate?: number;
+      christmasDiscountAmount?: number;
+      christmasCampaignName?: string;
       loyaltyCouponApplied?: boolean;
       loyaltyCouponCode?: string;
       loyaltyDiscountAmount?: number;
@@ -1925,12 +1938,37 @@ async function hydrateOrderRow(
     items: reconstructedErpItems,
     financials: {
       productsSubtotal: subtotal,
+      ...(typeof eventosJson?.pricing?.originalSubtotal === 'number'
+        ? { originalSubtotal: eventosJson.pricing.originalSubtotal }
+        : {}),
+      ...(typeof eventosJson?.pricing?.promotionalSubtotal === 'number'
+        ? { promotionalSubtotal: eventosJson.pricing.promotionalSubtotal }
+        : {}),
       discountAmount,
       shippingFee,
       finalTotal: total,
       firstPurchasePromoUsed:
         eventosJson?.pricing?.firstPurchasePromoApplied ??
         (!eventosJson?.pricing?.loyaltyCouponApplied && discountAmount > 0),
+      ...(typeof eventosJson?.pricing?.firstPurchaseDiscountAmount === 'number'
+        ? {
+            firstPurchaseDiscountAmount:
+              eventosJson.pricing.firstPurchaseDiscountAmount,
+          }
+        : {}),
+      ...(eventosJson?.pricing?.christmasPromoApplied
+        ? {
+            christmasPromoApplied: true,
+            christmasDiscountRate:
+              eventosJson.pricing.christmasDiscountRate ??
+              CHRISTMAS_2027_DISCOUNT_RATE,
+            christmasDiscountAmount:
+              eventosJson.pricing.christmasDiscountAmount ?? 0,
+            christmasCampaignName:
+              eventosJson.pricing.christmasCampaignName ??
+              CHRISTMAS_2027_PROMO_NAME,
+          }
+        : {}),
       ...(eventosJson?.pricing?.loyaltyCouponCode
         ? {
             loyaltyCouponCode: eventosJson.pricing.loyaltyCouponCode,
@@ -1951,12 +1989,37 @@ async function hydrateOrderRow(
     items: items as unknown as Order['items'],
     pricing: {
       subtotal,
+      ...(typeof eventosJson?.pricing?.originalSubtotal === 'number'
+        ? { originalSubtotal: eventosJson.pricing.originalSubtotal }
+        : {}),
+      ...(typeof eventosJson?.pricing?.promotionalSubtotal === 'number'
+        ? { promotionalSubtotal: eventosJson.pricing.promotionalSubtotal }
+        : {}),
       discountAmount,
       shippingFee,
       total,
       firstPurchasePromoApplied:
         eventosJson?.pricing?.firstPurchasePromoApplied ??
         (!eventosJson?.pricing?.loyaltyCouponApplied && discountAmount > 0),
+      ...(typeof eventosJson?.pricing?.firstPurchaseDiscountAmount === 'number'
+        ? {
+            firstPurchaseDiscountAmount:
+              eventosJson.pricing.firstPurchaseDiscountAmount,
+          }
+        : {}),
+      ...(eventosJson?.pricing?.christmasPromoApplied
+        ? {
+            christmasPromoApplied: true,
+            christmasDiscountRate:
+              eventosJson.pricing.christmasDiscountRate ??
+              CHRISTMAS_2027_DISCOUNT_RATE,
+            christmasDiscountAmount:
+              eventosJson.pricing.christmasDiscountAmount ?? 0,
+            christmasCampaignName:
+              eventosJson.pricing.christmasCampaignName ??
+              CHRISTMAS_2027_PROMO_NAME,
+          }
+        : {}),
       ...(eventosJson?.pricing?.loyaltyCouponApplied
         ? {
             loyaltyCouponApplied: true,
@@ -2993,6 +3056,27 @@ nocodbRouter.post(
         orders: toLoyaltyCandidatesFromHydrated(priorOrders),
       });
 
+      const nowIso = new Date().toISOString();
+      const christmasPromoApplied = isChristmas2027PromoActive(nowIso);
+      const promotionalSubtotal = christmasPromoApplied
+        ? Math.round(
+            validatedItems.reduce(
+              (sum: number, item) =>
+                sum +
+                getEcobagPromotionalPricing(item.unitPrice, nowIso)
+                  .effectivePrice *
+                  item.quantity,
+              0
+            ) * 100
+          ) / 100
+        : subtotal;
+      const christmasDiscountAmount = christmasPromoApplied
+        ? Math.max(
+            0,
+            Math.round((subtotal - promotionalSubtotal) * 100) / 100
+          )
+        : 0;
+
       // Validate Loyalty Coupon on server if supplied
       let loyaltyCouponApplied = false;
       let validatedCouponCode: string | undefined;
@@ -3013,7 +3097,9 @@ nocodbRouter.post(
         loyaltyCouponApplied = true;
         validatedCouponCode = couponCheck.coupon.code;
         loyaltyDiscountAmount =
-          Math.round(subtotal * couponCheck.coupon.discountRate * 100) / 100;
+          Math.round(
+            promotionalSubtotal * couponCheck.coupon.discountRate * 100
+          ) / 100;
       }
 
       // First-purchase 5% promotion (preserved intact when loyalty coupon is not used)
@@ -3029,11 +3115,14 @@ nocodbRouter.post(
         }
       }
 
-      const discountAmount = loyaltyCouponApplied
+      const firstPurchaseDiscountAmount = isEligibleFirstPurchase
+        ? Math.round(promotionalSubtotal * 0.05 * 100) / 100
+        : 0;
+      const extraDiscountAmount = loyaltyCouponApplied
         ? loyaltyDiscountAmount
-        : isEligibleFirstPurchase
-          ? Math.round(subtotal * 0.05 * 100) / 100
-          : 0;
+        : firstPurchaseDiscountAmount;
+      const discountAmount =
+        Math.round((christmasDiscountAmount + extraDiscountAmount) * 100) / 100;
       const shippingFee = 0;
       const total = Math.max(
         0,
@@ -3130,7 +3219,6 @@ nocodbRouter.post(
       }
 
       // 4. Build Order & ERP payload
-      const nowIso = new Date().toISOString();
       const orderCode = `IE-${String(Math.floor(10000 + Math.random() * 89999))}`;
       const idempotencyStored = rawIdempotencyKey || orderCode;
       const paymentLabel =
@@ -3186,10 +3274,21 @@ nocodbRouter.post(
         }),
         financials: {
           productsSubtotal: subtotal,
+          originalSubtotal: subtotal,
+          promotionalSubtotal,
           discountAmount,
           shippingFee,
           finalTotal: total,
           firstPurchasePromoUsed: isEligibleFirstPurchase,
+          firstPurchaseDiscountAmount,
+          ...(christmasPromoApplied
+            ? {
+                christmasPromoApplied: true,
+                christmasDiscountRate: CHRISTMAS_2027_DISCOUNT_RATE,
+                christmasDiscountAmount,
+                christmasCampaignName: CHRISTMAS_2027_PROMO_NAME,
+              }
+            : {}),
           ...(loyaltyCouponApplied
             ? {
                 loyaltyCouponCode: validatedCouponCode,
@@ -3275,10 +3374,21 @@ nocodbRouter.post(
               shippingAddress: savedAddress,
               pricing: {
                 subtotal,
+                originalSubtotal: subtotal,
+                promotionalSubtotal,
                 discountAmount,
                 shippingFee,
                 total,
                 firstPurchasePromoApplied: isEligibleFirstPurchase,
+                firstPurchaseDiscountAmount,
+                ...(christmasPromoApplied
+                  ? {
+                      christmasPromoApplied: true,
+                      christmasDiscountRate: CHRISTMAS_2027_DISCOUNT_RATE,
+                      christmasDiscountAmount,
+                      christmasCampaignName: CHRISTMAS_2027_PROMO_NAME,
+                    }
+                  : {}),
                 ...(loyaltyCouponApplied
                   ? {
                       loyaltyCouponApplied: true,
@@ -3296,8 +3406,8 @@ nocodbRouter.post(
           {
             aliases: ['observacoes'],
             value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)}${
-              validatedCouponCode ? ` · Cupom ${validatedCouponCode}` : ''
-            }`,
+              christmasPromoApplied ? ' · Promoção Natal 2027 (-15%)' : ''
+            }${validatedCouponCode ? ` · Cupom ${validatedCouponCode}` : ''}`,
           },
         ]);
 
@@ -3569,6 +3679,13 @@ nocodbRouter.post(
               paidAt: nowIso,
               loyaltyCouponCode: validatedCouponCode,
               discountAmount,
+              ...(christmasPromoApplied
+                ? {
+                    christmasPromoApplied: true,
+                    christmasDiscountAmount,
+                    christmasCampaignName: CHRISTMAS_2027_PROMO_NAME,
+                  }
+                : {}),
             }),
           },
         ]);
@@ -3640,10 +3757,21 @@ nocodbRouter.post(
               shippingAddress: savedAddress,
               pricing: {
                 subtotal,
+                originalSubtotal: subtotal,
+                promotionalSubtotal,
                 discountAmount,
                 shippingFee,
                 total,
                 firstPurchasePromoApplied: isEligibleFirstPurchase,
+                firstPurchaseDiscountAmount,
+                ...(christmasPromoApplied
+                  ? {
+                      christmasPromoApplied: true,
+                      christmasDiscountRate: CHRISTMAS_2027_DISCOUNT_RATE,
+                      christmasDiscountAmount,
+                      christmasCampaignName: CHRISTMAS_2027_PROMO_NAME,
+                    }
+                  : {}),
                 ...(loyaltyCouponApplied
                   ? {
                       loyaltyCouponApplied: true,
@@ -3658,7 +3786,9 @@ nocodbRouter.post(
           },
           {
             aliases: ['observacoes'],
-            value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)} · Fidelidade ${updatedLoyalty.activeCard.cardId} (${updatedLoyalty.activeCard.stamps.length}/3 selos)${
+            value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)}${
+              christmasPromoApplied ? ' · Promoção Natal 2027 (-15%)' : ''
+            } · Fidelidade ${updatedLoyalty.activeCard.cardId} (${updatedLoyalty.activeCard.stamps.length}/3 selos)${
               validatedCouponCode ? ` · Cupom usado: ${validatedCouponCode}` : ''
             }${
               updatedLoyalty.availableCoupon
@@ -3701,10 +3831,21 @@ nocodbRouter.post(
           items: validatedItems,
           pricing: {
             subtotal,
+            originalSubtotal: subtotal,
+            promotionalSubtotal,
             discountAmount,
             shippingFee,
             total,
             firstPurchasePromoApplied: isEligibleFirstPurchase,
+            firstPurchaseDiscountAmount,
+            ...(christmasPromoApplied
+              ? {
+                  christmasPromoApplied: true,
+                  christmasDiscountRate: CHRISTMAS_2027_DISCOUNT_RATE,
+                  christmasDiscountAmount,
+                  christmasCampaignName: CHRISTMAS_2027_PROMO_NAME,
+                }
+              : {}),
             ...(loyaltyCouponApplied
               ? {
                   loyaltyCouponApplied: true,

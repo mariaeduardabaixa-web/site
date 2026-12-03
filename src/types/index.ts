@@ -236,8 +236,15 @@ export interface CustomerProfile {
 export interface PromotionCalculation {
   isEligible: boolean;
   subtotal: number;
+  originalSubtotal?: number;
+  promotionalSubtotal?: number;
   discountRate: number;
   discountAmount: number;
+  firstPurchaseDiscountAmount?: number;
+  christmasPromoApplied?: boolean;
+  christmasDiscountRate?: number;
+  christmasDiscountAmount?: number;
+  christmasCampaignName?: string;
   shippingFee: number;
   originalShippingFee: number;
   freeShippingApplied: boolean;
@@ -245,6 +252,7 @@ export interface PromotionCalculation {
   reason: string;
   loyaltyCouponApplied?: boolean;
   loyaltyCouponCode?: string;
+  loyaltyDiscountAmount?: number;
 }
 
 export type DeliveryTrackingRegion = 'monte_alto_sp' | 'correios';
@@ -341,10 +349,17 @@ export interface Order {
   items: CartItem[];
   pricing: {
     subtotal: number;
+    originalSubtotal?: number;
+    promotionalSubtotal?: number;
     discountAmount: number;
     shippingFee: number;
     total: number;
     firstPurchasePromoApplied: boolean;
+    firstPurchaseDiscountAmount?: number;
+    christmasPromoApplied?: boolean;
+    christmasDiscountRate?: number;
+    christmasDiscountAmount?: number;
+    christmasCampaignName?: string;
     loyaltyCouponApplied?: boolean;
     loyaltyCouponCode?: string;
     loyaltyDiscountAmount?: number;
@@ -422,10 +437,17 @@ export interface ErpOrderPayload {
   }>;
   financials: {
     productsSubtotal: number;
+    originalSubtotal?: number;
+    promotionalSubtotal?: number;
     discountAmount: number;
     shippingFee: number;
     finalTotal: number;
     firstPurchasePromoUsed: boolean;
+    firstPurchaseDiscountAmount?: number;
+    christmasPromoApplied?: boolean;
+    christmasDiscountRate?: number;
+    christmasDiscountAmount?: number;
+    christmasCampaignName?: string;
     loyaltyCouponCode?: string;
     loyaltyDiscountAmount?: number;
   };

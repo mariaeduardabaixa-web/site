@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
-import { ArrowRight, ShoppingBag, User } from 'lucide-react';
+import { ArrowRight, Gift, ShoppingBag, User } from 'lucide-react';
+import {
+  CHRISTMAS_2027_BADGE_LABEL,
+  hasChristmas2027PromoEnded,
+} from '../services/promotionService';
 import { BrandLogo } from './BrandLogo';
 
 interface HomePageProps {
@@ -17,6 +21,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   onOpenAccount,
 }) => {
   const [bagImageError, setBagImageError] = useState(false);
+  const showChristmasBanner = !hasChristmas2027PromoEnded();
 
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#536895] overflow-x-hidden">
@@ -69,6 +74,51 @@ export const HomePage: React.FC<HomePageProps> = ({
           </nav>
         </div>
       </header>
+
+      {/* Banner Promoção Especial de Natal 2027 (removido automaticamente após 24/12/2027) */}
+      {showChristmasBanner && (
+        <section
+          aria-label="Promoção Especial de Natal 2027"
+          className="relative z-10 w-full bg-[#FAF8F4] border-b border-[#DBD6BE]/80"
+        >
+          <div className="w-full max-w-[1320px] mx-auto px-4 sm:px-8 lg:px-12 py-4 sm:py-5">
+            <div className="rounded-2xl bg-white border border-[#DBD6BE] px-5 py-4 sm:px-7 sm:py-5 shadow-[0_8px_24px_-14px_rgba(83,104,149,0.28)] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+              <div className="flex items-start gap-3.5 sm:gap-4">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#536895]/10 border border-[#536895]/20 text-[#536895] flex items-center justify-center shrink-0 mt-0.5">
+                  <Gift className="w-5 h-5" strokeWidth={1.85} />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#536895] text-white text-[11px] font-semibold tracking-wide">
+                      {CHRISTMAS_2027_BADGE_LABEL}
+                    </span>
+                    <h2 className="font-display text-lg sm:text-xl font-bold text-[#181A1F] leading-snug">
+                      Natal com mais significado!
+                    </h2>
+                  </div>
+                  <p className="text-sm text-[#2D3139] leading-relaxed">
+                    Surpreenda quem você ama com uma ecobag personalizada e aproveite 15% de desconto.
+                  </p>
+                  <p className="text-xs sm:text-[13px] font-semibold text-[#536895]">
+                    Promoção válida de 01 a 24 de dezembro de 2027.
+                  </p>
+                </div>
+              </div>
+
+              <div className="shrink-0">
+                <button
+                  type="button"
+                  onClick={onStartPersonalize}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#536895] hover:bg-[#41547D] active:bg-[#37486B] text-white text-xs sm:text-sm font-semibold tracking-wide transition-colors whitespace-nowrap shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#536895]"
+                >
+                  <span>Aproveitar promoção</span>
+                  <ArrowRight className="w-4 h-4" strokeWidth={2} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Seção Principal — Hero em duas colunas com formas orgânicas em azul (#536895) e branco (#FFFFFF) */}
       <main className="relative flex-1 flex items-center bg-white overflow-hidden">

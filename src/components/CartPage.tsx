@@ -11,7 +11,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import { BAG_SIZES, COTTON_COLORS, formatBRL } from '../data/catalog';
-import { calculateOrderPricing } from '../services/promotionService';
+import {
+  calculateOrderPricing,
+  getEcobagPromotionalPricing,
+} from '../services/promotionService';
 import { CartItem, CustomerProfile, Order } from '../types';
 import { BrandLogo } from './BrandLogo';
 
@@ -143,7 +146,10 @@ export const CartPage: React.FC<CartPageProps> = ({
             <div className="lg:col-span-8 space-y-4">
               {items.map((item) => {
                 const sizeSpec = BAG_SIZES[item.configuration?.size] ?? BAG_SIZES.M;
-                const itemSubtotal = item.unitPrice * item.quantity;
+                const priceInfo = getEcobagPromotionalPricing(item.unitPrice);
+                const originalItemSubtotal = item.unitPrice * item.quantity;
+                const effectiveItemSubtotal =
+                  priceInfo.effectivePrice * item.quantity;
                 const notes = summarizeCustomizations(item);
 
                 return (
@@ -166,6 +172,11 @@ export const CartPage: React.FC<CartPageProps> = ({
                     <div className="flex-1 min-w-0 flex flex-col justify-between gap-3">
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div>
+                          {priceInfo.promoActive && priceInfo.badgeLabel && (
+                            <span className="inline-flex items-center px-2 py-0.5 mb-1.5 rounded-md bg-[#536895] text-white text-[10px] font-semibold">
+                              {priceInfo.badgeLabel}
+                            </span>
+                          )}
                           <h3 className="text-base font-semibold text-[#181A1F]">
                             Ecobag Personalizada · {sizeSpec.name}
                           </h3>
@@ -175,12 +186,34 @@ export const CartPage: React.FC<CartPageProps> = ({
                         </div>
 
                         <div className="text-right tabular-nums font-mono">
-                          <div className="text-base font-semibold text-[#181A1F]">
-                            {formatBRL(itemSubtotal)}
-                          </div>
-                          <div className="text-xs text-[#5A606B]">
-                            {formatBRL(item.unitPrice)} / un.
-                          </div>
+                          {priceInfo.promoActive ? (
+                            <>
+                              <div className="text-xs text-[#5A606B] line-through">
+                                {formatBRL(originalItemSubtotal)}
+                              </div>
+                              <div className="text-base font-semibold text-[#536895]">
+                                {formatBRL(effectiveItemSubtotal)}
+                              </div>
+                              <div className="text-[11px] text-[#5A606B]">
+                                <span className="line-through mr-1">
+                                  {formatBRL(priceInfo.originalPrice)}
+                                </span>
+                                <span className="text-[#536895] font-semibold">
+                                  {formatBRL(priceInfo.promotionalPrice)}
+                                </span>{' '}
+                                / un.
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="text-base font-semibold text-[#181A1F]">
+                                {formatBRL(originalItemSubtotal)}
+                              </div>
+                              <div className="text-xs text-[#5A606B]">
+                                {formatBRL(item.unitPrice)} / un.
+                              </div>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -264,6 +297,18 @@ export const CartPage: React.FC<CartPageProps> = ({
                 </div>
               )}
 
+              {pricing.christmasPromoApplied && (
+                <div className="rounded-xl bg-[#FAF8F4] border border-[#536895]/30 p-4 space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
+                    <Gift className="w-4 h-4 shrink-0" />
+                    <span>15% OFF – Promoção de Natal</span>
+                  </div>
+                  <p className="text-xs text-[#181A1F]">
+                    Promoção Especial de Natal 2027 aplicada automaticamente em todas as ecobags (01 a 24/12/2027).
+                  </p>
+                </div>
+              )}
+
               {pricing.isEligible ? (
                 <div className="rounded-xl bg-[#536895]/8 border border-[#536895]/25 p-4 space-y-1.5">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#536895]">
@@ -288,14 +333,30 @@ export const CartPage: React.FC<CartPageProps> = ({
                   </span>
                 </div>
 
-                {pricing.isEligible && (
-                  <div className="flex justify-between text-[#536895]">
-                    <span>Desconto de 5% (1ª compra)</span>
-                    <span className="font-mono font-semibold tabular-nums">
-                      -{formatBRL(pricing.discountAmount)}
-                    </span>
-                  </div>
-                )}
+                {pricing.christmasPromoApplied &&
+                  (pricing.christmasDiscountAmount ?? 0) > 0 && (
+                    <div className="flex justify-between text-[#536895]">
+                      <span>15% OFF – Promoção de Natal</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        -{formatBRL(pricing.christmasDiscountAmount ?? 0)}
+                      </span>
+                    </div>
+                  )}
+
+                {pricing.isEligible &&
+                  (pricing.firstPurchaseDiscountAmount ?? pricing.discountAmount) >
+                    0 && (
+                    <div className="flex justify-between text-[#536895]">
+                      <span>Desconto de 5% (1ª compra)</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        -
+                        {formatBRL(
+                          pricing.firstPurchaseDiscountAmount ??
+                            pricing.discountAmount
+                        )}
+                      </span>
+                    </div>
+                  )}
 
                 <div className="pt-3 border-t border-[#E5E2D8] flex justify-between items-baseline">
                   <span className="font-semibold text-[#181A1F]">
