@@ -1,9 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowRight, Gift, ShoppingBag, User } from 'lucide-react';
-import {
-  CHRISTMAS_2027_BADGE_LABEL,
-  hasChristmas2027PromoEnded,
-} from '../services/promotionService';
+import natalEcobagIllustration from '../assets/images/natal_ecobag_presente_1796644804010.jpg';
+import { hasChristmas2027PromoEnded } from '../services/promotionService';
 import { BrandLogo } from './BrandLogo';
 
 interface HomePageProps {
@@ -21,6 +19,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   onOpenAccount,
 }) => {
   const [bagImageError, setBagImageError] = useState(false);
+  const [christmasImageError, setChristmasImageError] = useState(false);
   const showChristmasBanner = !hasChristmas2027PromoEnded();
 
   return (
@@ -79,41 +78,209 @@ export const HomePage: React.FC<HomePageProps> = ({
       {showChristmasBanner && (
         <section
           aria-label="Promoção Especial de Natal 2027"
-          className="relative z-10 w-full bg-[#FAF8F4] border-b border-[#DBD6BE]/80"
+          className="relative z-10 w-full bg-gradient-to-b from-[#FAF8F4] via-[#FBF9F3] to-white border-b border-[#E3DCC9]"
         >
-          <div className="w-full max-w-[1320px] mx-auto px-4 sm:px-8 lg:px-12 py-4 sm:py-5">
-            <div className="rounded-2xl bg-white border border-[#DBD6BE] px-5 py-4 sm:px-7 sm:py-5 shadow-[0_8px_24px_-14px_rgba(83,104,149,0.28)] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-              <div className="flex items-start gap-3.5 sm:gap-4">
-                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#536895]/10 border border-[#536895]/20 text-[#536895] flex items-center justify-center shrink-0 mt-0.5">
-                  <Gift className="w-5 h-5" strokeWidth={1.85} />
-                </div>
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#536895] text-white text-[11px] font-semibold tracking-wide">
-                      {CHRISTMAS_2027_BADGE_LABEL}
+          <div className="w-full max-w-[1320px] mx-auto px-4 sm:px-8 lg:px-12 py-5 sm:py-6">
+            <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-[#FFFFFF] via-[#FCFBF7] to-[#F6F1E4] border border-[#DDD4BC] shadow-[0_18px_42px_-26px_rgba(83,104,149,0.32)]">
+              {/* Cordão delicado de luzes natalinas e estrelas em dourado no topo */}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 1200 72"
+                fill="none"
+                preserveAspectRatio="none"
+                className="pointer-events-none select-none absolute top-0 inset-x-0 w-full h-14 sm:h-16 z-0 opacity-90"
+              >
+                <path
+                  d="M-10 8 C150 42, 310 42, 460 14 C610 -6, 760 44, 920 18 C1040 0, 1130 28, 1210 10"
+                  stroke="#C8A24A"
+                  strokeOpacity="0.34"
+                  strokeWidth="1.25"
+                />
+                <circle cx="96" cy="27" r="3" fill="#E8C76B" fillOpacity="0.85" />
+                <circle cx="96" cy="27" r="7" fill="#E8C76B" fillOpacity="0.18" />
+                <circle cx="235" cy="36" r="2.6" fill="#D4AF5A" fillOpacity="0.75" />
+                <circle cx="382" cy="24" r="3.2" fill="#E8C76B" fillOpacity="0.9" />
+                <circle cx="382" cy="24" r="7.5" fill="#E8C76B" fillOpacity="0.2" />
+                <circle cx="564" cy="11" r="2.5" fill="#C8A24A" fillOpacity="0.7" />
+                <circle cx="718" cy="27" r="3" fill="#E8C76B" fillOpacity="0.85" />
+                <circle cx="718" cy="27" r="7" fill="#E8C76B" fillOpacity="0.18" />
+                <circle cx="884" cy="21" r="2.6" fill="#D4AF5A" fillOpacity="0.75" />
+                <circle cx="1055" cy="14" r="3" fill="#E8C76B" fillOpacity="0.85" />
+              </svg>
+
+              {/* Ramo botânico de pinheiro, estrelas douradas e pequenas frutas vermelhas no canto inferior esquerdo */}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 220 120"
+                fill="none"
+                className="pointer-events-none select-none hidden sm:block absolute -bottom-2 -left-2 w-40 lg:w-48 h-auto z-0 opacity-85"
+              >
+                <path
+                  d="M8 112 C48 92, 92 84, 146 86"
+                  stroke="#2E5A44"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M28 102 L18 76 M44 96 L38 70 M64 90 L60 66 M84 87 L84 65 M106 86 L112 67 M126 86 L136 72"
+                  stroke="#2E5A44"
+                  strokeOpacity="0.82"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M34 100 L52 114 M58 92 L78 108 M82 88 L104 103 M108 87 L128 99"
+                  stroke="#3E6E54"
+                  strokeOpacity="0.75"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+                <circle cx="62" cy="91" r="3.4" fill="#A9383B" />
+                <circle cx="69" cy="87" r="2.8" fill="#B9474A" />
+                <circle cx="66" cy="96" r="2.6" fill="#982E31" />
+                <path
+                  d="M174 78 L176.8 84.2 L183 87 L176.8 89.8 L174 96 L171.2 89.8 L165 87 L171.2 84.2 Z"
+                  fill="#C8A24A"
+                  fillOpacity="0.75"
+                />
+              </svg>
+
+              {/* Estrelas delicadas douradas no canto superior direito */}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 140 90"
+                fill="none"
+                className="pointer-events-none select-none absolute top-2 right-3 w-24 sm:w-28 h-auto z-0 opacity-80"
+              >
+                <path
+                  d="M104 16 L106.8 23.2 L114 26 L106.8 28.8 L104 36 L101.2 28.8 L94 26 L101.2 23.2 Z"
+                  fill="#C8A24A"
+                />
+                <path
+                  d="M72 28 L73.7 32.3 L78 34 L73.7 35.7 L72 40 L70.3 35.7 L66 34 L70.3 32.3 Z"
+                  fill="#D6B46A"
+                />
+                <path
+                  d="M122 48 L123.4 51.6 L127 53 L123.4 54.4 L122 58 L120.6 54.4 L117 53 L120.6 51.6 Z"
+                  fill="#C8A24A"
+                  fillOpacity="0.75"
+                />
+              </svg>
+
+              {/* Borda interna dourada sutil */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-2 sm:inset-2.5 rounded-xl border border-[#C8A24A]/25 z-0"
+              />
+
+              <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 items-center gap-6 lg:gap-8 p-6 sm:px-9 sm:py-7 lg:px-11 lg:py-8">
+                {/* Coluna esquerda — Editorial natalino + selo visual 15% OFF + CTA */}
+                <div className="lg:col-span-7 flex flex-col items-start space-y-4">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold tracking-[0.14em] uppercase text-[#9A782D]">
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      className="w-3.5 h-3.5 text-[#C8A24A] shrink-0"
+                    >
+                      <path
+                        d="M8 1 L9.6 6.4 L15 8 L9.6 9.6 L8 15 L6.4 9.6 L1 8 L6.4 6.4 Z"
+                        fill="currentColor"
+                      />
+                    </svg>
+                    <span>Campanha Especial de Natal</span>
+                    <span aria-hidden="true" className="text-[#C8A24A]">
+                      ·
                     </span>
-                    <h2 className="font-display text-lg sm:text-xl font-bold text-[#181A1F] leading-snug">
-                      Natal com mais significado!
+                    <span className="text-[#536895]">Inside Ecobag</span>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-5 w-full">
+                    {/* Destaque 15% OFF */}
+                    <div className="inline-flex items-center gap-3 self-start px-4 py-3 rounded-xl bg-[#536895] border border-[#D6B46A]/65 shadow-[0_10px_24px_-12px_rgba(83,104,149,0.65)] shrink-0">
+                      <div className="flex flex-col items-center leading-none">
+                        <span className="font-display text-2xl sm:text-[1.9rem] font-bold text-white tabular-nums tracking-tight">
+                          15%
+                        </span>
+                        <span className="mt-1 text-[10px] font-bold tracking-[0.22em] text-[#F1DC9E] uppercase">
+                          OFF
+                        </span>
+                      </div>
+                      <span
+                        aria-hidden="true"
+                        className="h-9 w-px bg-[#F1DC9E]/35"
+                      />
+                      <div className="text-left leading-tight">
+                        <span className="block text-[11px] font-medium text-[#F5EFE0]">
+                          Em todas
+                        </span>
+                        <span className="block text-xs font-semibold text-white">
+                          as ecobags
+                        </span>
+                      </div>
+                    </div>
+
+                    <h2 className="font-display text-[1.65rem] sm:text-[2rem] lg:text-[2.2rem] font-semibold text-[#536895] leading-[1.14] tracking-[-0.015em] text-balance">
+                      Um Natal cheio de significado!
                     </h2>
                   </div>
-                  <p className="text-sm text-[#2D3139] leading-relaxed">
-                    Surpreenda quem você ama com uma ecobag personalizada e aproveite 15% de desconto.
-                  </p>
-                  <p className="text-xs sm:text-[13px] font-semibold text-[#536895]">
-                    Promoção válida de 01 a 24 de dezembro de 2027.
-                  </p>
-                </div>
-              </div>
 
-              <div className="shrink-0">
-                <button
-                  type="button"
-                  onClick={onStartPersonalize}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#536895] hover:bg-[#41547D] active:bg-[#37486B] text-white text-xs sm:text-sm font-semibold tracking-wide transition-colors whitespace-nowrap shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#536895]"
-                >
-                  <span>Aproveitar promoção</span>
-                  <ArrowRight className="w-4 h-4" strokeWidth={2} />
-                </button>
+                  <p className="text-sm sm:text-[15.5px] text-[#2D3139] leading-relaxed max-w-xl">
+                    Surpreenda quem você ama com uma ecobag personalizada.
+                  </p>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3.5 sm:gap-5 pt-1 w-full">
+                    <button
+                      type="button"
+                      onClick={onStartPersonalize}
+                      className="group w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-xl bg-[#536895] hover:bg-[#41547D] active:bg-[#37486B] text-white text-sm font-semibold tracking-wide transition-all duration-200 whitespace-nowrap shrink-0 shadow-[0_10px_24px_-10px_rgba(83,104,149,0.6)] hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#536895]"
+                    >
+                      <Gift className="w-4 h-4 text-[#F1DC9E] shrink-0" strokeWidth={1.9} />
+                      <span>Aproveitar promoção</span>
+                      <ArrowRight
+                        className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5"
+                        strokeWidth={2}
+                      />
+                    </button>
+
+                    <div className="flex items-center gap-2 text-xs sm:text-[13px] font-medium text-[#5A606B]">
+                      <span
+                        aria-hidden="true"
+                        className="hidden sm:inline-block h-4 w-px bg-[#D6CEB8]"
+                      />
+                      <span>Promoção válida de 01 a 24 de dezembro de 2027.</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Coluna direita — Ilustração da ecobag personalizada como presente de Natal */}
+                <div className="lg:col-span-5 flex items-center justify-center">
+                  <div className="relative w-full max-w-[380px] lg:max-w-[420px] aspect-[4/3] rounded-xl overflow-hidden bg-[#FAF8F4] border border-[#E2D9C2] shadow-[0_12px_30px_-18px_rgba(24,26,31,0.22)]">
+                    {!christmasImageError ? (
+                      <img
+                        src={natalEcobagIllustration}
+                        alt="Ilustração de ecobag personalizada com laço azul e dourado como presente de Natal cercada por ramos de pinheiro e estrelas douradas"
+                        draggable={false}
+                        referrerPolicy="no-referrer"
+                        onError={() => setChristmasImageError(true)}
+                        className="w-full h-full object-cover select-none"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-br from-[#FAF8F4] to-[#EFE8D6]">
+                        <Gift
+                          className="w-10 h-10 text-[#536895] mb-2"
+                          strokeWidth={1.6}
+                        />
+                        <span className="font-display text-base font-semibold text-[#536895]">
+                          Presente Personalizado Inside Ecobag
+                        </span>
+                        <span className="text-xs text-[#5A606B] mt-1">
+                          15% OFF · 01 a 24 de dezembro de 2027
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
