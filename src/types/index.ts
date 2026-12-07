@@ -248,6 +248,8 @@ export interface PromotionCalculation {
   shippingFee: number;
   originalShippingFee: number;
   freeShippingApplied: boolean;
+  shippingCalculated?: boolean;
+  shippingLabel?: string;
   total: number;
   reason: string;
   loyaltyCouponApplied?: boolean;
@@ -353,6 +355,9 @@ export interface Order {
     promotionalSubtotal?: number;
     discountAmount: number;
     shippingFee: number;
+    originalShippingFee?: number;
+    freeShippingApplied?: boolean;
+    shippingLabel?: string;
     total: number;
     firstPurchasePromoApplied: boolean;
     firstPurchaseDiscountAmount?: number;
@@ -441,6 +446,9 @@ export interface ErpOrderPayload {
     promotionalSubtotal?: number;
     discountAmount: number;
     shippingFee: number;
+    originalShippingFee?: number;
+    freeShippingApplied?: boolean;
+    shippingLabel?: string;
     finalTotal: number;
     firstPurchasePromoUsed: boolean;
     firstPurchaseDiscountAmount?: number;

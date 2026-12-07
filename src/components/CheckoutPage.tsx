@@ -42,6 +42,15 @@ function makeIdempotencyKey(): string {
   return `ch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+const DEMO_INITIAL_ADDRESS = {
+  cep: '15910-067',
+  street: 'Doutor Raul da Rocha Medeiros',
+  neighborhood: 'Centro',
+  city: 'Monte Alto',
+  state: 'SP',
+  number: '100',
+} as const;
+
 interface CheckoutPageProps {
   items: CartItem[];
   customer: CustomerProfile | null;
@@ -75,24 +84,34 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   // Address & Shipping state
   const defaultAddr =
     customer?.addresses.find((a) => a.isDefault) ?? customer?.addresses[0];
-  const [cep, setCep] = useState(formatCepMask(defaultAddr?.cep ?? ''));
-  const [street, setStreet] = useState(defaultAddr?.street ?? '');
-  const [number, setNumber] = useState(defaultAddr?.number ?? '');
+  const initialCep = formatCepMask(
+    defaultAddr?.cep || DEMO_INITIAL_ADDRESS.cep
+  );
+  const isUsingInitialDemoAddressRef = useRef<boolean>(!defaultAddr);
+  const [cep, setCep] = useState(initialCep);
+  const [street, setStreet] = useState(
+    defaultAddr?.street ?? DEMO_INITIAL_ADDRESS.street
+  );
+  const [number, setNumber] = useState(
+    defaultAddr?.number ?? DEMO_INITIAL_ADDRESS.number
+  );
   const [complement, setComplement] = useState(defaultAddr?.complement ?? '');
   const [reference, setReference] = useState(defaultAddr?.reference ?? '');
   const [neighborhood, setNeighborhood] = useState(
-    defaultAddr?.neighborhood ?? ''
+    defaultAddr?.neighborhood ?? DEMO_INITIAL_ADDRESS.neighborhood
   );
-  const [city, setCity] = useState(defaultAddr?.city ?? '');
+  const [city, setCity] = useState(
+    defaultAddr?.city ?? DEMO_INITIAL_ADDRESS.city
+  );
   const [stateUf, setStateUf] = useState(
-    normalizeBrazilianUf(defaultAddr?.state ?? '')
+    normalizeBrazilianUf(defaultAddr?.state || DEMO_INITIAL_ADDRESS.state)
   );
   const [cepLookupState, setCepLookupState] = useState<
     'idle' | 'loading' | 'success' | 'not_found' | 'error'
   >('idle');
   const [cepFeedback, setCepFeedback] = useState<string | null>(null);
   const lastQueriedCepRef = useRef<string>(
-    defaultAddr?.cep ? defaultAddr.cep.replace(/\D/g, '') : ''
+    sanitizeCepDigits(initialCep)
   );
   const cepAbortRef = useRef<AbortController | null>(null);
   const cepDebounceRef = useRef<number | null>(null);
@@ -202,8 +221,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     setPhone((prev) => prev || customer.phone || '');
     const addr =
       customer.addresses.find((a) => a.isDefault) ?? customer.addresses[0];
-    if (addr && !cep.trim() && !street.trim() && !city.trim()) {
+    if (
+      addr &&
+      (isUsingInitialDemoAddressRef.current ||
+        (!cep.trim() && !street.trim() && !city.trim()))
+    ) {
       const masked = formatCepMask(addr.cep);
+      isUsingInitialDemoAddressRef.current = false;
       lastQueriedCepRef.current = masked.replace(/\D/g, '');
       setCep(masked);
       setStreet(addr.street);
@@ -250,6 +274,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
       if (result.status === 'success') {
         const resolved = result.data;
+        isUsingInitialDemoAddressRef.current = false;
         setStreet(resolved.street || '');
         setNeighborhood(resolved.neighborhood || '');
         setCity(resolved.city || '');
@@ -312,6 +337,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
 
     const masked = formatCepMask(digits);
+    isUsingInitialDemoAddressRef.current = false;
     setCep(masked);
 
     if (digits.length < 8) {
@@ -344,6 +370,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     customerOrders,
     allOrders,
     emailToCheck: email,
+    address: currentAddress,
+    hasAddressProvided: Boolean(
+      city.trim() && VALID_BRAZILIAN_UFS.has(normalizeBrazilianUf(stateUf))
+    ),
     applyLoyaltyCoupon,
     loyaltyCouponCode: activeCouponCodeToUse,
   });
@@ -392,6 +422,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       const addr = found.addresses.find((a) => a.isDefault) ?? found.addresses[0];
       if (addr) {
         const masked = formatCepMask(addr.cep);
+        isUsingInitialDemoAddressRef.current = false;
         lastQueriedCepRef.current = masked.replace(/\D/g, '');
         setCep(masked);
         setStreet(addr.street);
@@ -595,6 +626,8 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       customerOrders,
       allOrders,
       emailToCheck: cleanEmail,
+      address: normalizedAddressPayload,
+      hasAddressProvided: true,
       applyLoyaltyCoupon,
       loyaltyCouponCode: activeCouponCodeToUse,
     });
@@ -661,6 +694,9 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         promotionalSubtotal: finalPricing.promotionalSubtotal,
         discountAmount: finalPricing.discountAmount,
         shippingFee: finalPricing.shippingFee,
+        originalShippingFee: finalPricing.originalShippingFee,
+        freeShippingApplied: finalPricing.freeShippingApplied,
+        shippingLabel: finalPricing.shippingLabel,
         total: finalPricing.total,
         firstPurchasePromoApplied: finalPricing.isEligible,
         firstPurchaseDiscountAmount: finalPricing.firstPurchaseDiscountAmount,
@@ -950,7 +986,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     type="text"
                     required
                     value={street}
-                    onChange={(e) => setStreet(e.target.value)}
+                    onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
+                      setStreet(e.target.value);
+                    }}
                     placeholder="Av. Paulista"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
@@ -989,7 +1028,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     type="text"
                     required
                     value={number}
-                    onChange={(e) => setNumber(e.target.value)}
+                    onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
+                      setNumber(e.target.value);
+                    }}
                     placeholder="Ex: 1000"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
@@ -1001,7 +1043,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   <input
                     type="text"
                     value={complement}
-                    onChange={(e) => setComplement(e.target.value)}
+                    onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
+                      setComplement(e.target.value);
+                    }}
                     placeholder="Apto 42"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
@@ -1013,7 +1058,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   <input
                     type="text"
                     value={reference}
-                    onChange={(e) => setReference(e.target.value)}
+                    onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
+                      setReference(e.target.value);
+                    }}
                     placeholder="Próximo à praça"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
@@ -1027,7 +1075,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     type="text"
                     name="neighborhood"
                     value={neighborhood}
-                    onChange={(e) => setNeighborhood(e.target.value)}
+                    onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
+                      setNeighborhood(e.target.value);
+                    }}
                     placeholder="Bela Vista"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
@@ -1042,7 +1093,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     autoComplete="address-level2"
                     required
                     value={city}
-                    onChange={(e) => setCity(e.target.value)}
+                    onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
+                      setCity(e.target.value);
+                    }}
                     placeholder="São Paulo"
                     className="w-full rounded-xl border border-[#DBD6BE] bg-[#FAF9F5] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#536895]"
                   />
@@ -1058,6 +1112,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                     required
                     value={stateUf}
                     onChange={(e) => {
+                      isUsingInitialDemoAddressRef.current = false;
                       const val = e.target.value;
                       if (val.trim().length > 2) {
                         const normalized = normalizeBrazilianUf(val);
@@ -1385,6 +1440,23 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   </div>
                 );
               })()}
+
+              <div className="flex justify-between items-center gap-2">
+                <span className="text-[#5A606B]">Frete</span>
+                {pricing.freeShippingApplied ? (
+                  <span className="font-semibold text-[#536895] text-right">
+                    {pricing.shippingLabel || 'Frete grátis – Monte Alto/SP'}
+                  </span>
+                ) : pricing.shippingCalculated ? (
+                  <span className="font-mono font-medium tabular-nums text-[#181A1F]">
+                    {formatBRL(pricing.shippingFee)}
+                  </span>
+                ) : (
+                  <span className="text-xs text-[#5A606B]">
+                    Informe cidade e UF
+                  </span>
+                )}
+              </div>
 
               <div className="pt-3 border-t border-[#E5E2D8] flex justify-between items-baseline">
                 <span className="font-semibold text-[#181A1F]">

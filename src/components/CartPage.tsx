@@ -358,6 +358,13 @@ export const CartPage: React.FC<CartPageProps> = ({
                     </div>
                   )}
 
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-[#5A606B]">Frete</span>
+                  <span className="text-xs text-[#5A606B] text-right">
+                    Calculado no checkout (grátis em Monte Alto/SP)
+                  </span>
+                </div>
+
                 <div className="pt-3 border-t border-[#E5E2D8] flex justify-between items-baseline">
                   <span className="font-semibold text-[#181A1F]">
                     Total

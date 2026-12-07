@@ -5,6 +5,7 @@ import {
   Order,
   PromotionCalculation,
 } from '../types';
+import { normalizeBrazilianUf, VALID_BRAZILIAN_UFS } from './cepService';
 
 export const CHRISTMAS_2027_PROMO_NAME = 'Promoção Especial de Natal 2027';
 export const CHRISTMAS_2027_BADGE_LABEL = '15% OFF – Promoção de Natal';
@@ -13,8 +14,118 @@ export const CHRISTMAS_2027_END_DATE = '2027-12-24';
 export const CHRISTMAS_2027_DISCOUNT_RATE = 0.15;
 export const CHRISTMAS_2027_TIMEZONE = 'America/Sao_Paulo';
 
+export const MONTE_ALTO_FREE_SHIPPING_LABEL = 'Frete grátis – Monte Alto/SP';
+
+export interface ShippingCalculation {
+  shippingCalculated: boolean;
+  freeShippingApplied: boolean;
+  shippingFee: number;
+  originalShippingFee: number;
+  shippingLabel: string;
+  shippingService?: string;
+}
+
 export function roundCurrency(value: number): number {
   return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+/**
+ * Identifica exclusivamente pelos campos de cidade e UF se o endereço de entrega
+ * pertence a Monte Alto / SP (não utiliza apenas o CEP).
+ */
+export function isMonteAltoFreeShippingAddress(
+  address?: Partial<Pick<Address, 'city' | 'state'>> | null
+): boolean {
+  if (!address) return false;
+  const cityNorm = String(address.city ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const stateUf = normalizeBrazilianUf(address.state);
+
+  const isMonteAltoCity =
+    cityNorm === 'monte alto' ||
+    cityNorm === 'monte alto sp' ||
+    cityNorm === 'monte alto sao paulo';
+
+  return isMonteAltoCity && stateUf === 'SP';
+}
+
+const SUDESTE_SUL_UFS = new Set(['MG', 'RJ', 'ES', 'PR', 'SC', 'RS']);
+const CENTRO_OESTE_UFS = new Set(['DF', 'GO', 'MS', 'MT']);
+const NORDESTE_UFS = new Set(['BA', 'PE', 'CE', 'RN', 'PB', 'SE', 'AL', 'PI', 'MA']);
+
+/**
+ * Calcula o frete do pedido a partir da cidade e UF informadas no checkout:
+ * - Monte Alto/SP: frete grátis automático (R$ 0,00) sem necessidade de cupom.
+ * - Demais cidades: cálculo normal de frete (Correios por região + quantidade de ecobags),
+ *   sem concessão automática de frete grátis.
+ */
+export function calculateShippingForAddress(params: {
+  address?: Partial<Pick<Address, 'city' | 'state' | 'cep'>> | null;
+  items: CartItem[];
+}): ShippingCalculation {
+  const { address, items } = params;
+  const city = String(address?.city ?? '').trim();
+  const stateUf = normalizeBrazilianUf(address?.state);
+
+  if (!city || !VALID_BRAZILIAN_UFS.has(stateUf)) {
+    return {
+      shippingCalculated: false,
+      freeShippingApplied: false,
+      shippingFee: 0,
+      originalShippingFee: 0,
+      shippingLabel: 'A calcular após informar o endereço',
+    };
+  }
+
+  if (isMonteAltoFreeShippingAddress({ city, state: stateUf })) {
+    return {
+      shippingCalculated: true,
+      freeShippingApplied: true,
+      shippingFee: 0,
+      originalShippingFee: 0,
+      shippingLabel: MONTE_ALTO_FREE_SHIPPING_LABEL,
+      shippingService: 'Entrega Local - Monte Alto/SP',
+    };
+  }
+
+  const totalUnits = Math.max(
+    1,
+    items.reduce((sum, item) => sum + Math.max(1, Number(item.quantity) || 1), 0)
+  );
+  const extraUnits = Math.max(0, totalUnits - 1);
+
+  let baseFee = 39.9;
+  let perExtraBag = 4.5;
+
+  if (stateUf === 'SP') {
+    baseFee = 16.9;
+    perExtraBag = 2.5;
+  } else if (SUDESTE_SUL_UFS.has(stateUf)) {
+    baseFee = 22.9;
+    perExtraBag = 3.0;
+  } else if (CENTRO_OESTE_UFS.has(stateUf)) {
+    baseFee = 27.9;
+    perExtraBag = 3.5;
+  } else if (NORDESTE_UFS.has(stateUf)) {
+    baseFee = 33.9;
+    perExtraBag = 4.0;
+  }
+
+  const shippingFee = roundCurrency(baseFee + extraUnits * perExtraBag);
+
+  return {
+    shippingCalculated: true,
+    freeShippingApplied: false,
+    shippingFee,
+    originalShippingFee: shippingFee,
+    shippingLabel: 'Frete (Correios)',
+    shippingService: 'Correios',
+  };
 }
 
 /**
@@ -164,9 +275,11 @@ export function checkFirstPurchaseEligibility(
 }
 
 /**
- * Computes cart & checkout totals applying the Christmas 2027 15% discount when active
- * (01/12/2027 to 24/12/2027) and any loyalty / first-purchase discount without ever
- * double-applying the Christmas 15% discount.
+ * Computes cart & checkout totals applying:
+ * - Christmas 2027 15% discount on ecobags when active (01/12/2027 to 24/12/2027)
+ * - Loyalty coupon (20%) or First-purchase promo (5%) without double discounting
+ * - Shipping fee rule: free shipping strictly for Monte Alto/SP (by city + UF),
+ *   normal shipping calculation for all other cities.
  */
 export function calculateOrderPricing(params: {
   items: CartItem[];
@@ -186,6 +299,7 @@ export function calculateOrderPricing(params: {
     customerOrders,
     allOrders,
     emailToCheck,
+    address,
     applyLoyaltyCoupon,
     loyaltyCouponCode,
     referenceDate = new Date(),
@@ -216,11 +330,15 @@ export function calculateOrderPricing(params: {
       shippingFee: 0,
       originalShippingFee: 0,
       freeShippingApplied: false,
+      shippingCalculated: false,
+      shippingLabel: 'A calcular após informar o endereço',
       total: 0,
       reason: 'Carrinho vazio.',
       loyaltyCouponApplied: false,
     };
   }
+
+  const shipping = calculateShippingForAddress({ address, items });
 
   const christmasPromoApplied = isChristmas2027PromoActive(referenceDate);
   const promotionalSubtotal = christmasPromoApplied
@@ -262,7 +380,7 @@ export function calculateOrderPricing(params: {
     );
     const total = Math.max(
       0,
-      roundCurrency(originalSubtotal - totalDiscountAmount)
+      roundCurrency(originalSubtotal - totalDiscountAmount + shipping.shippingFee)
     );
     return {
       isEligible: false,
@@ -280,9 +398,11 @@ export function calculateOrderPricing(params: {
       ...(christmasPromoApplied
         ? { christmasCampaignName: CHRISTMAS_2027_PROMO_NAME }
         : {}),
-      shippingFee: 0,
-      originalShippingFee: 0,
-      freeShippingApplied: false,
+      shippingFee: shipping.shippingFee,
+      originalShippingFee: shipping.originalShippingFee,
+      freeShippingApplied: shipping.freeShippingApplied,
+      shippingCalculated: shipping.shippingCalculated,
+      shippingLabel: shipping.shippingLabel,
       total,
       reason: `Cupom fidelidade ${matchedLoyaltyCoupon.code} (20% de desconto) aplicado.`,
       loyaltyCouponApplied: true,
@@ -310,7 +430,7 @@ export function calculateOrderPricing(params: {
   // Guard strictly against negative values
   const total = Math.max(
     0,
-    roundCurrency(originalSubtotal - totalDiscountAmount)
+    roundCurrency(originalSubtotal - totalDiscountAmount + shipping.shippingFee)
   );
 
   return {
@@ -329,9 +449,11 @@ export function calculateOrderPricing(params: {
     ...(christmasPromoApplied
       ? { christmasCampaignName: CHRISTMAS_2027_PROMO_NAME }
       : {}),
-    shippingFee: 0,
-    originalShippingFee: 0,
-    freeShippingApplied: false,
+    shippingFee: shipping.shippingFee,
+    originalShippingFee: shipping.originalShippingFee,
+    freeShippingApplied: shipping.freeShippingApplied,
+    shippingCalculated: shipping.shippingCalculated,
+    shippingLabel: shipping.shippingLabel,
     total,
     reason: eligibility.reason,
     loyaltyCouponApplied: false,

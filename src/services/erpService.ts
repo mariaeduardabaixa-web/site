@@ -392,6 +392,15 @@ export function buildErpOrderPayload(
         : {}),
       discountAmount: order.pricing.discountAmount,
       shippingFee: order.pricing.shippingFee,
+      ...(typeof order.pricing.originalShippingFee === 'number'
+        ? { originalShippingFee: order.pricing.originalShippingFee }
+        : {}),
+      ...(typeof order.pricing.freeShippingApplied === 'boolean'
+        ? { freeShippingApplied: order.pricing.freeShippingApplied }
+        : {}),
+      ...(order.pricing.shippingLabel
+        ? { shippingLabel: order.pricing.shippingLabel }
+        : {}),
       finalTotal: order.pricing.total,
       firstPurchasePromoUsed: order.pricing.firstPurchasePromoApplied,
       ...(typeof order.pricing.firstPurchaseDiscountAmount === 'number'

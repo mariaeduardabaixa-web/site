@@ -42,10 +42,13 @@ import {
   normalizeOrderForErpView,
 } from '../../src/services/erpService';
 import {
+  calculateShippingForAddress,
   CHRISTMAS_2027_DISCOUNT_RATE,
   CHRISTMAS_2027_PROMO_NAME,
   getEcobagPromotionalPricing,
   isChristmas2027PromoActive,
+  isMonteAltoFreeShippingAddress,
+  MONTE_ALTO_FREE_SHIPPING_LABEL,
 } from '../../src/services/promotionService';
 import type {
   Address,
@@ -1599,6 +1602,9 @@ async function hydrateOrderRow(
       promotionalSubtotal?: number;
       discountAmount?: number;
       shippingFee?: number;
+      originalShippingFee?: number;
+      freeShippingApplied?: boolean;
+      shippingLabel?: string;
       total?: number;
       firstPurchasePromoApplied?: boolean;
       firstPurchaseDiscountAmount?: number;
@@ -1922,6 +1928,22 @@ async function hydrateOrderRow(
         }
       : undefined;
 
+  const hydratedFreeShippingApplied =
+    typeof eventosJson?.pricing?.freeShippingApplied === 'boolean'
+      ? eventosJson.pricing.freeShippingApplied
+      : shippingFee === 0 && isMonteAltoFreeShippingAddress(shippingAddress);
+  const hydratedOriginalShippingFee =
+    typeof eventosJson?.pricing?.originalShippingFee === 'number'
+      ? eventosJson.pricing.originalShippingFee
+      : shippingFee;
+  const hydratedShippingLabel =
+    sanitizeString(String(eventosJson?.pricing?.shippingLabel ?? ''), 80) ||
+    (hydratedFreeShippingApplied
+      ? MONTE_ALTO_FREE_SHIPPING_LABEL
+      : shippingFee > 0
+        ? 'Frete (Correios)'
+        : undefined);
+
   const erpPayload = {
     schemaVersion: '1.0',
     targetModule: 'Pedidos de Clientes',
@@ -1946,6 +1968,9 @@ async function hydrateOrderRow(
         : {}),
       discountAmount,
       shippingFee,
+      originalShippingFee: hydratedOriginalShippingFee,
+      freeShippingApplied: hydratedFreeShippingApplied,
+      ...(hydratedShippingLabel ? { shippingLabel: hydratedShippingLabel } : {}),
       finalTotal: total,
       firstPurchasePromoUsed:
         eventosJson?.pricing?.firstPurchasePromoApplied ??
@@ -1997,6 +2022,9 @@ async function hydrateOrderRow(
         : {}),
       discountAmount,
       shippingFee,
+      originalShippingFee: hydratedOriginalShippingFee,
+      freeShippingApplied: hydratedFreeShippingApplied,
+      ...(hydratedShippingLabel ? { shippingLabel: hydratedShippingLabel } : {}),
       total,
       firstPurchasePromoApplied:
         eventosJson?.pricing?.firstPurchasePromoApplied ??
@@ -2893,34 +2921,49 @@ nocodbRouter.post(
             email,
             true
           ).catch(() => ({ meta: null, record: null }));
+          const dupOrderPk = getRecordPk(dupLookup.record, dupLookup.meta);
           if (dupCustomerLookup.record && dupCustomerLookup.meta) {
             const dupCid = getRecordPk(
               dupCustomerLookup.record,
               dupCustomerLookup.meta
             );
-            const [dupAddrs, dupOrders] = await Promise.all([
+            const [dupAddrs, dupOrders, persMeta, pagMeta] = await Promise.all([
               fetchCustomerAddresses(dupCid),
               fetchCustomerFullOrders(dupCid, email),
+              getTableMeta('personalizacoes').catch(() => null),
+              getTableMeta('pagamentos').catch(() => null),
             ]);
-            const dupOrderPk = getRecordPk(dupLookup.record, dupLookup.meta);
-            const matchedOrder =
+            let matchedOrder =
               dupOrders.find((o) => o.id === dupOrderPk) ?? dupOrders[0];
-            if (matchedOrder) {
-              const { loyalty } = await syncAndPersistCustomerLoyalty({
-                customerRow: dupCustomerLookup.record,
-                customerMeta: dupCustomerLookup.meta,
-                orders: dupOrders,
-              });
-              const dupCust = mapCustomerRow(
-                dupCustomerLookup.record,
-                dupCustomerLookup.meta,
-                dupAddrs,
-                dupOrders.length > 0,
-                loyalty
+            if (!matchedOrder) {
+              matchedOrder = await hydrateOrderRow(
+                dupLookup.record,
+                dupLookup.meta,
+                persMeta,
+                pagMeta,
+                dupCid,
+                email
               );
-              res.status(200).json({ order: matchedOrder, customer: dupCust });
-              return;
             }
+            const ordersForLoyalty = dupOrders.some(
+              (o) => o.id === matchedOrder.id
+            )
+              ? dupOrders
+              : [matchedOrder, ...dupOrders];
+            const { loyalty } = await syncAndPersistCustomerLoyalty({
+              customerRow: dupCustomerLookup.record,
+              customerMeta: dupCustomerLookup.meta,
+              orders: ordersForLoyalty,
+            });
+            const dupCust = mapCustomerRow(
+              dupCustomerLookup.record,
+              dupCustomerLookup.meta,
+              dupAddrs,
+              ordersForLoyalty.length > 0,
+              loyalty
+            );
+            res.status(200).json({ order: matchedOrder, customer: dupCust });
+            return;
           }
         }
       }
@@ -3123,10 +3166,17 @@ nocodbRouter.post(
         : firstPurchaseDiscountAmount;
       const discountAmount =
         Math.round((christmasDiscountAmount + extraDiscountAmount) * 100) / 100;
-      const shippingFee = 0;
+      const shippingCalc = calculateShippingForAddress({
+        address: { city, state, cep: formatCepDisplay(cepDigits) },
+        items: validatedItems,
+      });
+      const shippingFee = shippingCalc.shippingFee;
+      const originalShippingFee = shippingCalc.originalShippingFee;
+      const freeShippingApplied = shippingCalc.freeShippingApplied;
+      const shippingLabel = shippingCalc.shippingLabel;
       const total = Math.max(
         0,
-        Math.round((subtotal - discountAmount) * 100) / 100
+        Math.round((subtotal - discountAmount + shippingFee) * 100) / 100
       );
 
       // 3. Reuse matching Address or create new Address in Enderecos
@@ -3278,6 +3328,9 @@ nocodbRouter.post(
           promotionalSubtotal,
           discountAmount,
           shippingFee,
+          originalShippingFee,
+          freeShippingApplied,
+          shippingLabel,
           finalTotal: total,
           firstPurchasePromoUsed: isEligibleFirstPurchase,
           firstPurchaseDiscountAmount,
@@ -3378,6 +3431,9 @@ nocodbRouter.post(
                 promotionalSubtotal,
                 discountAmount,
                 shippingFee,
+                originalShippingFee,
+                freeShippingApplied,
+                shippingLabel,
                 total,
                 firstPurchasePromoApplied: isEligibleFirstPurchase,
                 firstPurchaseDiscountAmount,
@@ -3406,6 +3462,8 @@ nocodbRouter.post(
           {
             aliases: ['observacoes'],
             value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)}${
+              freeShippingApplied ? ` · ${MONTE_ALTO_FREE_SHIPPING_LABEL}` : ` · Frete ${shippingFee.toFixed(2)}`
+            }${
               christmasPromoApplied ? ' · Promoção Natal 2027 (-15%)' : ''
             }${validatedCouponCode ? ` · Cupom ${validatedCouponCode}` : ''}`,
           },
@@ -3679,6 +3737,9 @@ nocodbRouter.post(
               paidAt: nowIso,
               loyaltyCouponCode: validatedCouponCode,
               discountAmount,
+              shippingFee,
+              freeShippingApplied,
+              shippingLabel,
               ...(christmasPromoApplied
                 ? {
                     christmasPromoApplied: true,
@@ -3761,6 +3822,9 @@ nocodbRouter.post(
                 promotionalSubtotal,
                 discountAmount,
                 shippingFee,
+                originalShippingFee,
+                freeShippingApplied,
+                shippingLabel,
                 total,
                 firstPurchasePromoApplied: isEligibleFirstPurchase,
                 firstPurchaseDiscountAmount,
@@ -3787,6 +3851,8 @@ nocodbRouter.post(
           {
             aliases: ['observacoes'],
             value: `Pedido ${orderCode} (${name} · ${email}) · Total ${total.toFixed(2)}${
+              freeShippingApplied ? ` · ${MONTE_ALTO_FREE_SHIPPING_LABEL}` : ` · Frete ${shippingFee.toFixed(2)}`
+            }${
               christmasPromoApplied ? ' · Promoção Natal 2027 (-15%)' : ''
             } · Fidelidade ${updatedLoyalty.activeCard.cardId} (${updatedLoyalty.activeCard.stamps.length}/3 selos)${
               validatedCouponCode ? ` · Cupom usado: ${validatedCouponCode}` : ''
@@ -3835,6 +3901,9 @@ nocodbRouter.post(
             promotionalSubtotal,
             discountAmount,
             shippingFee,
+            originalShippingFee,
+            freeShippingApplied,
+            shippingLabel,
             total,
             firstPurchasePromoApplied: isEligibleFirstPurchase,
             firstPurchaseDiscountAmount,
@@ -4594,6 +4663,14 @@ nocodbRouter.get(
     }
   }
 );
+
+// --- API 404 Catch-All (prevents unmatched /api/* calls from returning HTML 404) ---
+nocodbRouter.use((req: Request, res: Response) => {
+  res.status(404).json({
+    error: `Endpoint de API não encontrado (${req.method} ${req.originalUrl}).`,
+    code: 'API_ROUTE_NOT_FOUND',
+  });
+});
 
 // --- Centralized Error Middleware ---
 nocodbRouter.use(

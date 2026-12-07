@@ -487,12 +487,16 @@ async function nocoRequest<T>(
   }
 
   if (!response.ok) {
-    const detail =
+    const rawDetail =
       typeof data === 'object' && data !== null && 'msg' in data
-        ? String((data as { msg: unknown }).msg)
+        ? String((data as { msg: unknown }).msg ?? '').trim()
         : typeof data === 'object' && data !== null && 'message' in data
-          ? String((data as { message: unknown }).message)
-          : `Erro HTTP ${response.status} ao comunicar com NocoDB`;
+          ? String((data as { message: unknown }).message ?? '').trim()
+          : typeof data === 'object' && data !== null && 'error' in data
+            ? String((data as { error: unknown }).error ?? '').trim()
+            : '';
+    const detail =
+      rawDetail || `Erro HTTP ${response.status} ao comunicar com NocoDB`;
     throw new NocoApiError(detail, response.status >= 500 ? 502 : response.status);
   }
 

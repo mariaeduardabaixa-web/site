@@ -41,6 +41,10 @@ import {
   canCustomerConfirmDelivery,
   getOrderCurrentStatus,
 } from '../services/erpService';
+import {
+  isMonteAltoFreeShippingAddress,
+  MONTE_ALTO_FREE_SHIPPING_LABEL,
+} from '../services/promotionService';
 import { storageService } from '../services/storageService';
 import {
   Address,
@@ -2243,18 +2247,40 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                                       </div>
                                     )}
 
-                                    {(selectedOrder.pricing.shippingFee ?? 0) > 0 && (
-                                      <div className="flex justify-between">
-                                        <span className="text-[#5A606B]">
-                                          Frete
-                                        </span>
-                                        <span className="font-mono tabular-nums text-[#181A1F]">
-                                          {formatBRL(
-                                            selectedOrder.pricing.shippingFee ?? 0
+                                    {(() => {
+                                      const fee =
+                                        selectedOrder.pricing.shippingFee ?? 0;
+                                      const isFreeMonteAlto =
+                                        selectedOrder.pricing
+                                          .freeShippingApplied ??
+                                        (fee === 0 &&
+                                          isMonteAltoFreeShippingAddress(
+                                            selectedOrder.shippingAddress
+                                          ));
+
+                                      if (!isFreeMonteAlto && fee <= 0) {
+                                        return null;
+                                      }
+
+                                      return (
+                                        <div className="flex justify-between items-center gap-2">
+                                          <span className="text-[#5A606B]">
+                                            Frete
+                                          </span>
+                                          {isFreeMonteAlto ? (
+                                            <span className="font-semibold text-[#536895] text-right">
+                                              {selectedOrder.pricing
+                                                .shippingLabel ||
+                                                MONTE_ALTO_FREE_SHIPPING_LABEL}
+                                            </span>
+                                          ) : (
+                                            <span className="font-mono tabular-nums text-[#181A1F]">
+                                              {formatBRL(fee)}
+                                            </span>
                                           )}
-                                        </span>
-                                      </div>
-                                    )}
+                                        </div>
+                                      );
+                                    })()}
 
                                     <div className="flex justify-between items-baseline pt-2.5 border-t border-[#DBD6BE]/70">
                                       <span className="text-sm font-semibold text-[#181A1F]">
